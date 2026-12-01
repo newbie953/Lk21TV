@@ -23,14 +23,17 @@ import com.example.model.MovieDetail
 import com.example.model.MovieItem
 import com.example.model.StreamServer
 import kotlinx.coroutines.CancellableContinuation
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.URI
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 data class ScrapedCatalogPayload(
@@ -50,7 +53,15 @@ class Lk21WebScraperEngine(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var attachedWebView: WebView? = null
     private var fallbackWebView: WebView? = null
-    private val webViewAttachedSignal = CompletableDeferred<Unit>()
+    private val compatibleUserAgent: String by lazy { buildCompatibleUserAgent(appContext) }
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     companion object {
         fun buildCompatibleUserAgent(context: Context): String {
@@ -103,14 +114,9 @@ class Lk21WebScraperEngine(context: Context) {
     fun attachWindowWebView(wv: WebView) {
         configureWebView(wv)
         attachedWebView = wv
-        if (!webViewAttachedSignal.isCompleted) {
-            webViewAttachedSignal.complete(Unit)
-        }
     }
 
     private suspend fun ensureWebView(): WebView? {
-        attachedWebView?.let { return it }
-        withTimeoutOrNull(1_500L) { webViewAttachedSignal.await() }
         attachedWebView?.let { return it }
         fallbackWebView?.let { return it }
         return withContext(Dispatchers.Main) {
@@ -123,7 +129,44 @@ class Lk21WebScraperEngine(context: Context) {
         }
     }
 
+    private suspend fun tryFetchHtml(url: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", compatibleUserAgent)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
+                .apply {
+                    if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+                }
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                resp.body?.string()
+            }
+        }.getOrNull()
+    }
+
+    private fun isCloudflareChallengeHtml(html: String): Boolean {
+        val lower = html.lowercase()
+        return lower.contains("just a moment") ||
+            lower.contains("cf-browser-verification") ||
+            lower.contains("challenges.cloudflare.com") ||
+            lower.contains("checking your browser")
+    }
+
     suspend fun loadAndScrapeCatalog(url: String): ScrapedCatalogPayload {
+        // Fast OkHttp path avoids spawning Chromium WebView GPU/rendernode on cold start when HTML is directly accessible
+        val fastHtml = tryFetchHtml(url)
+        if (!fastHtml.isNullOrBlank() && !isCloudflareChallengeHtml(fastHtml)) {
+            val fastCatalog = parseCatalogFromHtml(fastHtml, url)
+            if (fastCatalog.rows.isNotEmpty()) {
+                return fastCatalog
+            }
+        }
+
         val loaded = loadUrlAndWaitReady(url)
         if (!loaded) {
             return ScrapedCatalogPayload(isChallengePending = false, rows = emptyList(), genres = emptyList())
@@ -157,6 +200,14 @@ class Lk21WebScraperEngine(context: Context) {
     }
 
     suspend fun loadAndScrapeMovieDetail(movie: MovieItem): ScrapedDetailPayload {
+        val fastHtml = tryFetchHtml(movie.detailUrl)
+        if (!fastHtml.isNullOrBlank() && !isCloudflareChallengeHtml(fastHtml)) {
+            val fastDetail = parseDetailFromHtml(movie, fastHtml)
+            if (fastDetail != null && fastDetail.servers.isNotEmpty()) {
+                return ScrapedDetailPayload(isChallengePending = false, detail = fastDetail)
+            }
+        }
+
         val loaded = loadUrlAndWaitReady(movie.detailUrl)
         if (!loaded) {
             return ScrapedDetailPayload(isChallengePending = false, detail = null)
@@ -219,7 +270,11 @@ class Lk21WebScraperEngine(context: Context) {
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
-                        if (Lk21AdBlocker.isAdRequest(reqUrl)) {
+                        val lower = reqUrl?.lowercase().orEmpty()
+                        val isFontOrMedia = lower.contains(".woff") || lower.contains(".ttf") ||
+                            lower.contains(".otf") || lower.contains(".eot") ||
+                            lower.contains(".mp4") || lower.contains(".mp3") || lower.contains(".m3u8")
+                        if (Lk21AdBlocker.isAdRequest(reqUrl) || isFontOrMedia) {
                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
                         return super.shouldInterceptRequest(view, request)
@@ -254,8 +309,14 @@ class Lk21WebScraperEngine(context: Context) {
                         error: SslError?
                     ) {
                         handler?.cancel()
-                        mainFrameFailed = true
-                        safeResume(false)
+                        val errHost = runCatching { android.net.Uri.parse(error?.url).host?.lowercase() }.getOrNull()
+                        val targetHost = runCatching { android.net.Uri.parse(url).host?.lowercase() }.getOrNull()
+                        val isMainHostError = errHost.isNullOrBlank() || targetHost.isNullOrBlank() ||
+                            errHost == targetHost || errHost.endsWith(".$targetHost") || targetHost.endsWith(".$errHost")
+                        if (isMainHostError) {
+                            mainFrameFailed = true
+                            safeResume(false)
+                        }
                     }
 
                     override fun onRenderProcessGone(
@@ -469,6 +530,170 @@ class Lk21WebScraperEngine(context: Context) {
             episodes = episodes,
             relatedMovies = related
         )
+    }
+
+    internal fun parseCatalogFromHtml(html: String, baseUrl: String): ScrapedCatalogPayload {
+        val origin = runCatching {
+            val uri = URI(baseUrl)
+            "${uri.scheme}://${uri.authority}"
+        }.getOrElse { baseUrl.trimEnd('/') }
+
+        fun resolve(raw: String): String {
+            val u = decodeHtmlEntities(raw).trim()
+            return when {
+                u.isEmpty() || u.startsWith("data:") || u.startsWith("javascript:") -> ""
+                u.startsWith("//") -> "https:$u"
+                u.startsWith("/") -> "$origin$u"
+                u.startsWith("http") -> u
+                else -> "$origin/$u"
+            }
+        }
+
+        val cardRegex = Regex("""<(?:article|figure)\b[^>]*>[\s\S]*?</(?:article|figure)>""", RegexOption.IGNORE_CASE)
+        val hrefRegex = Regex("""<a\b[^>]*\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val imgRegex = Regex("""<img\b[^>]*?\b(?:data-src|data-lazy-src|data-original|src)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val altRegex = Regex("""\b(?:alt|title)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val headingRegex = Regex("""<(?:h[1-4]|figcaption)\b[^>]*>([\s\S]*?)</(?:h[1-4]|figcaption)>""", RegexOption.IGNORE_CASE)
+        val qualityRegex = Regex("""class=["'][^"']*(?:quality|qlty|label|badge)[^"']*["'][^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
+        val ratingRegex = Regex("""class=["'][^"']*(?:rating|imdb|score)[^"']*["'][^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
+        val yearRegex = Regex("""\b(19|20)\d{2}\b""")
+
+        val seen = linkedSetOf<String>()
+        val items = mutableListOf<MovieItem>()
+        cardRegex.findAll(html).forEach { match ->
+            if (items.size >= 36) return@forEach
+            val block = match.value
+            val href = resolve(hrefRegex.find(block)?.groupValues?.getOrNull(1).orEmpty())
+            val poster = resolve(imgRegex.find(block)?.groupValues?.getOrNull(1).orEmpty())
+            if (href.isBlank() || poster.isBlank() || !seen.add(href)) return@forEach
+            if (Regex("""/(genre|country|year|tag|author|page|wp-content|category|director|actor)/""", RegexOption.IGNORE_CASE).containsMatchIn(href)) {
+                return@forEach
+            }
+            val rawHeading = headingRegex.find(block)?.groupValues?.getOrNull(1)
+                ?.replace(Regex("<[^>]+>"), " ")
+                ?.let(::decodeHtmlEntities)
+                ?.trim()
+                .orEmpty()
+            val title = rawHeading.ifBlank {
+                decodeHtmlEntities(altRegex.find(block)?.groupValues?.getOrNull(1).orEmpty()).trim()
+            }.replace(Regex("\\s+"), " ")
+            if (title.length < 2) return@forEach
+
+            val quality = decodeHtmlEntities(qualityRegex.find(block)?.groupValues?.getOrNull(1).orEmpty())
+                .trim().take(14).ifBlank { "HD" }
+            val rating = ratingRegex.find(block)?.groupValues?.getOrNull(1)
+                ?.replace(Regex("[^0-9.]"), "")?.take(5).orEmpty()
+            val year = yearRegex.find(title)?.value.orEmpty()
+
+            items.add(
+                MovieItem(
+                    id = href,
+                    title = title,
+                    detailUrl = href,
+                    posterUrl = poster,
+                    quality = quality,
+                    rating = rating,
+                    year = year,
+                    category = "Film Terbaru"
+                )
+            )
+        }
+
+        val rows = if (items.size >= 2) {
+            listOf(MovieCategoryRow(title = "Film Pilihan", movies = items))
+        } else {
+            emptyList()
+        }
+        return ScrapedCatalogPayload(isChallengePending = false, rows = rows, genres = emptyList())
+    }
+
+    internal fun parseDetailFromHtml(movie: MovieItem, html: String): MovieDetail? {
+        val origin = runCatching {
+            val uri = URI(movie.detailUrl)
+            "${uri.scheme}://${uri.authority}"
+        }.getOrElse { movie.detailUrl.trimEnd('/') }
+
+        fun resolve(raw: String): String {
+            val u = decodeHtmlEntities(raw).trim()
+            return when {
+                u.isEmpty() || u == "about:blank" || u.startsWith("#") || u.startsWith("javascript:") || u.startsWith("data:") -> ""
+                u.startsWith("//") -> "https:$u"
+                u.startsWith("/") -> "$origin$u"
+                u.startsWith("http") -> u
+                else -> "$origin/$u"
+            }
+        }
+
+        val serverSeen = linkedSetOf<String>()
+        val servers = mutableListOf<StreamServer>()
+        fun addServer(name: String, rawUrl: String) {
+            val resolved = resolve(rawUrl)
+            if (resolved.isBlank() || Lk21AdBlocker.isAdRequest(resolved)) return
+            if (Regex("""\.(jpg|jpeg|png|gif|webp|svg|ico|css|js)(\?|$|#)""", RegexOption.IGNORE_CASE).containsMatchIn(resolved)) return
+            if (Regex("""challenges\.cloudflare|facebook|twitter|instagram|whatsapp|t\.me""", RegexOption.IGNORE_CASE).containsMatchIn(resolved)) return
+            if (serverSeen.add(resolved)) {
+                val cleanName = decodeHtmlEntities(name).replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                servers.add(
+                    StreamServer(
+                        name = cleanName.takeIf { it.isNotBlank() && it.length <= 32 } ?: "Server ${servers.size + 1}",
+                        url = resolved,
+                        quality = movie.quality.ifBlank { "HD" }
+                    )
+                )
+            }
+        }
+
+        val iframeRegex = Regex("""<iframe\b[^>]*?\b(?:src|data-src|data-lazy-src|data-embed)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        iframeRegex.findAll(html).forEach { m ->
+            addServer("Server Utama ${servers.size + 1}", m.groupValues[1])
+        }
+
+        val attrServerRegex = Regex(
+            """<(?:a|button|li|option)\b[^>]*?\b(?:data-url|data-src|data-iframe|data-player|data-video|data-server|value)=["']([^"']+)["'][^>]*>([\s\S]*?)</(?:a|button|li|option)>""",
+            RegexOption.IGNORE_CASE
+        )
+        attrServerRegex.findAll(html).forEach { m ->
+            val u = m.groupValues[1]
+            if (u.startsWith("http") || u.startsWith("//") || u.startsWith("/embed") || u.startsWith("/player") || u.startsWith("/iframe")) {
+                addServer(m.groupValues[2], u)
+            }
+        }
+
+        val inlineEmbedRegex = Regex(
+            """https?://[^\s"'<>\\]*(?:playeriframe|turbovip|turkvip|filemoon|vidhide|streamwish|hydrax|dood|rpmshare|upns)[^\s"'<>\\]*""",
+            RegexOption.IGNORE_CASE
+        )
+        inlineEmbedRegex.findAll(html).take(10).forEach { m ->
+            addServer("Server LK21 ${servers.size + 1}", m.value)
+        }
+
+        if (servers.isEmpty()) return null
+
+        val synMatch = Regex("""<(?:blockquote|div[^>]*class=["'][^"']*synopsis[^"']*["'])[^>]*>([\s\S]*?)</(?:blockquote|div)>""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+            ?.replace(Regex("<[^>]+>"), " ")
+            ?.let(::decodeHtmlEntities)
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            .orEmpty()
+
+        return MovieDetail(
+            movie = movie,
+            synopsis = synMatch,
+            servers = servers.take(12)
+        )
+    }
+
+    private fun decodeHtmlEntities(input: String): String {
+        return input
+            .replace("&amp;", "&")
+            .replace("&#038;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#039;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
     }
 
     fun destroy() {

@@ -793,6 +793,26 @@ fun TvPlayerScreen(
                                 error: SslError?
                             ) {
                                 handler?.cancel()
+                                val errHost = runCatching { Uri.parse(error?.url).host?.lowercase() }.getOrNull()
+                                val activeHost = runCatching {
+                                    Uri.parse(snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }).host?.lowercase()
+                                }.getOrNull()
+                                val isActiveFrame = errHost.isNullOrBlank() || activeHost.isNullOrBlank() ||
+                                    errHost == activeHost || errHost.endsWith(".$activeHost")
+                                if (isActiveFrame && resolvedStream == null && !isolatedBlobVideoActive) {
+                                    view?.post {
+                                        val latestServers = currentServersState
+                                        val nextIdx = latestServers.indices.firstOrNull { !triedServerIndices.contains(it) }
+                                        if (nextIdx != null) {
+                                            resolveStatus = "Sertifikat server tidak valid, mencoba ${latestServers[nextIdx].name}…"
+                                            onSwitchServer(nextIdx)
+                                        } else {
+                                            isResolving = false
+                                            playerError = "Sertifikat SSL server tidak valid. Pilih server LK21 lainnya atau periksa waktu perangkat."
+                                            hudVisible = true
+                                        }
+                                    }
+                                }
                             }
 
                             override fun onRenderProcessGone(

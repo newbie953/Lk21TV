@@ -3,7 +3,6 @@ package com.example
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Bundle
-import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -18,14 +17,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -105,19 +101,6 @@ fun LayarTvApp(
             .fillMaxSize()
             .background(CinemaObsidian)
     ) {
-        // Window-attached 1dp headless scraper WebView (invisible via View.INVISIBLE without Compose graphicsLayer)
-        AndroidView(
-            modifier = Modifier.size(1.dp),
-            factory = { ctx ->
-                runCatching {
-                    WebView(ctx).also { wv ->
-                        viewModel.attachScraperWebView(wv)
-                    }
-                }.getOrElse {
-                    android.view.View(ctx)
-                }
-            }
-        )
 
         AnimatedContent(
             targetState = currentScreen,
