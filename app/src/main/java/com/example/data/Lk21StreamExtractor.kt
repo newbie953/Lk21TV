@@ -1,0 +1,430 @@
+package com.example.data
+
+import android.webkit.CookieManager
+import androidx.compose.runtime.Immutable
+import androidx.media3.common.MimeTypes
+import com.example.model.StreamServer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.URI
+import java.util.Locale
+
+@Immutable
+data class SubtitleTrack(
+    val url: String,
+    val label: String = "Indonesia",
+    val mimeType: String = MimeTypes.TEXT_VTT
+)
+
+@Immutable
+data class ResolvedVideoStream(
+    val url: String,
+    val mimeType: String?,
+    val formatLabel: String,
+    val headers: Map<String, String> = emptyMap(),
+    val subtitles: List<SubtitleTrack> = emptyList()
+)
+
+data class ExtractedJsStreams(
+    val streams: List<String>,
+    val subtitles: List<SubtitleTrack>,
+    val iframes: List<String>,
+    val servers: List<StreamServer> = emptyList(),
+    val hasBlobVideo: Boolean = false
+)
+
+object Lk21StreamExtractor {
+
+    private val mediaPathRegex = Regex(
+        """\.(m3u8|mpd|mp4|mkv|webm|ts|m2ts|flv|mov|avi|m4v|3gp|ogg|ogv|ism|isml)(\?|$|#|&|/)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val hlsSegmentRegex = Regex(
+        """(seg[-_]?\d+|chunk[-_]?\d+|fragment[-_]?\d+|part[-_]?\d+|[-_]\d{3,}\.ts|\.ts\?.*(seg|seq|chunk|index)=)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val streamingEndpointRegex = Regex(
+        """(googlevideo\.com/videoplayback|master\.txt|playlist\.m3u8|chunklist|manifest\.mpd|/hls/|/dash/|mime=video)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val probeCandidateRegex = Regex(
+        """(videoplayback|/video/|/stream/|/hls/|/cdn/|/play/|/watch/|/file/|get_video|mime=video|/master\.txt|/playlist\.txt)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val subtitleExtRegex = Regex(
+        """\.(vtt|srt|ass|ssa|ttml)(\?|$|#)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val nonMediaExtRegex = Regex(
+        """\.(js|css|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|ttf|otf|json|xml|html|htm)(\?|$|#)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isDirectMediaUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        if (trimmed.startsWith("blob:", ignoreCase = true) || trimmed.startsWith("data:", ignoreCase = true)) {
+            return false
+        }
+        if (trimmed.startsWith("rtsp://", ignoreCase = true)) return true
+        if (Lk21AdBlocker.isAdRequest(trimmed)) return false
+        if (trimmed.contains("challenges.cloudflare.com", ignoreCase = true)) return false
+        if (nonMediaExtRegex.containsMatchIn(trimmed) && !streamingEndpointRegex.containsMatchIn(trimmed)) {
+            return false
+        }
+        // Avoid grabbing a single short HLS .ts segment instead of the .m3u8 playlist
+        if (trimmed.contains(".ts", ignoreCase = true) &&
+            !trimmed.contains(".m3u8", ignoreCase = true) &&
+            hlsSegmentRegex.containsMatchIn(trimmed)
+        ) {
+            return false
+        }
+        return mediaPathRegex.containsMatchIn(trimmed) || streamingEndpointRegex.containsMatchIn(trimmed)
+    }
+
+    fun shouldProbeContentType(url: String?, pageHost: String? = null): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http", ignoreCase = true)) return false
+        if (isDirectMediaUrl(trimmed)) return false
+        if (Lk21AdBlocker.isAdRequest(trimmed)) return false
+        if (nonMediaExtRegex.containsMatchIn(trimmed)) return false
+        if (trimmed.contains("challenges.cloudflare.com", ignoreCase = true)) return false
+        if (probeCandidateRegex.containsMatchIn(trimmed)) return true
+        val reqHost = runCatching { URI(trimmed).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
+        // Probe extensionless CDN / stream endpoints on external hosts
+        return reqHost.isNotEmpty() && !reqHost.contains("lk21") && reqHost != pageHost?.lowercase(Locale.US)
+    }
+
+    suspend fun probeMediaContentType(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String>
+    ): Pair<String?, String>? = withContext(Dispatchers.IO) {
+        runCatching {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=0-511")
+                .get()
+            headers.forEach { (k, v) ->
+                if (v.isNotBlank()) reqBuilder.header(k, v)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) return@use null
+                val contentType = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+                val bodyPreview = runCatching { resp.body?.string()?.take(256).orEmpty() }.getOrDefault("")
+                when {
+                    contentType.contains("mpegurl") || contentType.contains("x-mpegurl") || bodyPreview.trimStart().startsWith("#EXTM3U") ->
+                        MimeTypes.APPLICATION_M3U8 to "HLS"
+                    contentType.contains("dash+xml") || bodyPreview.contains("<MPD") ->
+                        MimeTypes.APPLICATION_MPD to "DASH"
+                    contentType.contains("video/mp4") -> MimeTypes.VIDEO_MP4 to "MP4"
+                    contentType.contains("video/webm") -> MimeTypes.VIDEO_WEBM to "WebM"
+                    contentType.contains("video/x-matroska") || contentType.contains("matroska") ->
+                        MimeTypes.VIDEO_MATROSKA to "MKV"
+                    contentType.contains("video/mp2t") -> MimeTypes.VIDEO_MP2T to "MPEG-TS"
+                    contentType.contains("video/x-flv") -> MimeTypes.VIDEO_FLV to "FLV"
+                    contentType.startsWith("video/") -> contentType.substringBefore(';') to "VIDEO"
+                    else -> null
+                }
+            }
+        }.getOrNull()
+    }
+
+    fun isSubtitleUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        if (trimmed.startsWith("blob:", ignoreCase = true) || trimmed.startsWith("data:", ignoreCase = true)) {
+            return false
+        }
+        return subtitleExtRegex.containsMatchIn(trimmed)
+    }
+
+    fun inferMimeTypeAndLabel(url: String): Pair<String?, String> {
+        val lower = url.lowercase(Locale.US)
+        return when {
+            lower.startsWith("rtsp://") -> MimeTypes.APPLICATION_RTSP to "RTSP"
+            lower.contains(".m3u8") || lower.contains("master.txt") || lower.contains("chunklist") || lower.contains("/hls/") ->
+                MimeTypes.APPLICATION_M3U8 to "HLS"
+            lower.contains(".mpd") || lower.contains("manifest.mpd") || lower.contains("/dash/") ->
+                MimeTypes.APPLICATION_MPD to "DASH"
+            lower.contains(".ism") || lower.contains(".isml") ->
+                MimeTypes.APPLICATION_SS to "SmoothStreaming"
+            lower.contains(".mkv") -> MimeTypes.VIDEO_MATROSKA to "MKV"
+            lower.contains(".webm") -> MimeTypes.VIDEO_WEBM to "WebM"
+            lower.contains(".mp4") || lower.contains(".m4v") -> MimeTypes.VIDEO_MP4 to "MP4"
+            lower.contains(".mov") -> MimeTypes.VIDEO_MP4 to "MOV"
+            lower.contains(".ts") || lower.contains(".m2ts") -> MimeTypes.VIDEO_MP2T to "MPEG-TS"
+            lower.contains(".flv") -> MimeTypes.VIDEO_FLV to "FLV"
+            lower.contains(".avi") -> MimeTypes.VIDEO_AVI to "AVI"
+            lower.contains(".3gp") -> MimeTypes.VIDEO_H263 to "3GP"
+            lower.contains(".ogv") || lower.contains(".ogg") -> MimeTypes.VIDEO_OGG to "OGG"
+            lower.contains("videoplayback") -> null to "STREAM"
+            else -> null to "AUTO"
+        }
+    }
+
+    fun streamPriority(url: String): Int {
+        val lower = url.lowercase(Locale.US)
+        return when {
+            lower.contains("master.m3u8") || lower.contains("master.txt") -> 0
+            lower.contains(".m3u8") -> 1
+            lower.contains(".mpd") -> 2
+            lower.contains(".mp4") || lower.contains(".mkv") || lower.contains(".webm") -> 3
+            else -> 4
+        }
+    }
+
+    fun inferSubtitleMimeType(url: String): String {
+        val lower = url.lowercase(Locale.US)
+        return when {
+            lower.contains(".srt") -> MimeTypes.APPLICATION_SUBRIP
+            lower.contains(".ass") || lower.contains(".ssa") -> MimeTypes.TEXT_SSA
+            lower.contains(".ttml") -> MimeTypes.APPLICATION_TTML
+            else -> MimeTypes.TEXT_VTT
+        }
+    }
+
+    fun buildHeadersForStream(
+        streamUrl: String,
+        refererUrl: String,
+        userAgent: String
+    ): Map<String, String> {
+        val headers = linkedMapOf<String, String>()
+        if (userAgent.isNotBlank()) {
+            headers["User-Agent"] = userAgent
+        }
+        val effectiveReferer = refererUrl.takeIf { it.startsWith("http") }
+        if (effectiveReferer != null) {
+            headers["Referer"] = effectiveReferer
+            runCatching {
+                val parsed = URI(effectiveReferer)
+                if (!parsed.scheme.isNullOrBlank() && !parsed.authority.isNullOrBlank()) {
+                    headers["Origin"] = "${parsed.scheme}://${parsed.authority}"
+                }
+            }
+        }
+        val cookie = runCatching {
+            val cm = CookieManager.getInstance()
+            val c1 = cm.getCookie(streamUrl)
+            val c2 = effectiveReferer?.let { cm.getCookie(it) }
+            when {
+                !c1.isNullOrBlank() -> c1
+                !c2.isNullOrBlank() -> c2
+                else -> null
+            }
+        }.getOrNull()
+        if (!cookie.isNullOrBlank()) {
+            headers["Cookie"] = cookie
+        }
+        return headers
+    }
+
+    fun buildResolvedStream(
+        streamUrl: String,
+        refererUrl: String,
+        userAgent: String,
+        subtitles: List<SubtitleTrack> = emptyList(),
+        forcedMimeAndLabel: Pair<String?, String>? = null
+    ): ResolvedVideoStream {
+        val (mimeType, formatLabel) = forcedMimeAndLabel ?: inferMimeTypeAndLabel(streamUrl)
+        return ResolvedVideoStream(
+            url = streamUrl,
+            mimeType = mimeType,
+            formatLabel = formatLabel,
+            headers = buildHeadersForStream(streamUrl, refererUrl, userAgent),
+            subtitles = subtitles.distinctBy { it.url }
+        )
+    }
+
+    fun parseExtractedJson(raw: String?): ExtractedJsStreams {
+        if (raw.isNullOrBlank() || raw == "null") {
+            return ExtractedJsStreams(emptyList(), emptyList(), emptyList(), emptyList())
+        }
+        val firstParsed = runCatching { MiniJsonReader(raw.trim()).readValue() }.getOrNull()
+        val rootObj = when (firstParsed) {
+            is String -> runCatching { MiniJsonReader(firstParsed.trim()).readValue() as? Map<*, *> }.getOrNull()
+            is Map<*, *> -> firstParsed
+            else -> null
+        } ?: return ExtractedJsStreams(emptyList(), emptyList(), emptyList(), emptyList())
+
+        return runCatching {
+            val streamsList = (rootObj["streams"] as? List<*>)
+                ?.mapNotNull { it as? String }
+                ?.filter { isDirectMediaUrl(it) }
+                ?.distinct()
+                ?.sortedBy { streamPriority(it) }
+                .orEmpty()
+
+            val subsList = (rootObj["subs"] as? List<*>)
+                ?.mapNotNull { entry ->
+                    val subMap = entry as? Map<*, *> ?: return@mapNotNull null
+                    val u = subMap["url"] as? String ?: return@mapNotNull null
+                    if (!isSubtitleUrl(u)) return@mapNotNull null
+                    val label = (subMap["label"] as? String)?.takeIf { it.isNotBlank() } ?: "Subtitle"
+                    SubtitleTrack(
+                        url = u,
+                        label = label,
+                        mimeType = inferSubtitleMimeType(u)
+                    )
+                }
+                ?.distinctBy { it.url }
+                .orEmpty()
+
+            val iframesList = (rootObj["iframes"] as? List<*>)
+                ?.mapNotNull { it as? String }
+                ?.filter { it.startsWith("http") && !Lk21AdBlocker.isAdRequest(it) }
+                ?.distinct()
+                .orEmpty()
+
+            val serversList = (rootObj["servers"] as? List<*>)
+                ?.mapIndexedNotNull { idx, entry ->
+                    val srvMap = entry as? Map<*, *> ?: return@mapIndexedNotNull null
+                    val url = srvMap["url"] as? String ?: return@mapIndexedNotNull null
+                    if (!url.startsWith("http") || Lk21AdBlocker.isAdRequest(url)) return@mapIndexedNotNull null
+                    val name = (srvMap["name"] as? String)?.takeIf { it.isNotBlank() } ?: "Server ${idx + 1}"
+                    StreamServer(name = name, url = url, quality = "HD")
+                }
+                ?.distinctBy { it.url }
+                .orEmpty()
+
+            ExtractedJsStreams(
+                streams = streamsList,
+                subtitles = subsList,
+                iframes = iframesList,
+                servers = serversList,
+                hasBlobVideo = rootObj["hasBlobVideo"] as? Boolean ?: false
+            )
+        }.getOrElse {
+            ExtractedJsStreams(emptyList(), emptyList(), emptyList(), emptyList(), false)
+        }
+    }
+
+    private class MiniJsonReader(private val input: String) {
+        private var pos = 0
+
+        fun readValue(): Any? {
+            skipWhitespace()
+            if (pos >= input.length) return null
+            return when (val ch = input[pos]) {
+                '{' -> readObject()
+                '[' -> readArray()
+                '"' -> readString()
+                't' -> readLiteral("true", true)
+                'f' -> readLiteral("false", false)
+                'n' -> readLiteral("null", null)
+                '-', in '0'..'9' -> readNumber()
+                else -> error("Unexpected token '$ch' at $pos")
+            }
+        }
+
+        private fun skipWhitespace() {
+            while (pos < input.length && input[pos].isWhitespace()) pos++
+        }
+
+        private fun readObject(): Map<String, Any?> {
+            pos++ // '{'
+            val map = linkedMapOf<String, Any?>()
+            skipWhitespace()
+            if (pos < input.length && input[pos] == '}') {
+                pos++
+                return map
+            }
+            while (pos < input.length) {
+                skipWhitespace()
+                val key = readString()
+                skipWhitespace()
+                if (pos < input.length && input[pos] == ':') pos++
+                val value = readValue()
+                map[key] = value
+                skipWhitespace()
+                if (pos < input.length && input[pos] == ',') {
+                    pos++
+                } else {
+                    if (pos < input.length && input[pos] == '}') pos++
+                    break
+                }
+            }
+            return map
+        }
+
+        private fun readArray(): List<Any?> {
+            pos++ // '['
+            val list = mutableListOf<Any?>()
+            skipWhitespace()
+            if (pos < input.length && input[pos] == ']') {
+                pos++
+                return list
+            }
+            while (pos < input.length) {
+                list.add(readValue())
+                skipWhitespace()
+                if (pos < input.length && input[pos] == ',') {
+                    pos++
+                } else {
+                    if (pos < input.length && input[pos] == ']') pos++
+                    break
+                }
+            }
+            return list
+        }
+
+        private fun readString(): String {
+            pos++ // '"'
+            val sb = StringBuilder()
+            while (pos < input.length) {
+                val ch = input[pos++]
+                when (ch) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        if (pos >= input.length) break
+                        when (val esc = input[pos++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            '/' -> sb.append('/')
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (pos + 4 <= input.length) {
+                                    val hex = input.substring(pos, pos + 4)
+                                    pos += 4
+                                    hex.toIntOrNull(16)?.let { sb.append(it.toChar()) }
+                                }
+                            }
+                            else -> sb.append(esc)
+                        }
+                    }
+                    else -> sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun readLiteral(expected: String, result: Any?): Any? {
+            if (input.startsWith(expected, pos)) {
+                pos += expected.length
+                return result
+            }
+            error("Invalid literal at $pos")
+        }
+
+        private fun readNumber(): Double {
+            val start = pos
+            if (input[pos] == '-') pos++
+            while (pos < input.length && (input[pos].isDigit() || input[pos] == '.' || input[pos] == 'e' || input[pos] == 'E' || input[pos] == '+' || input[pos] == '-')) {
+                pos++
+            }
+            return input.substring(start, pos).toDoubleOrNull() ?: 0.0
+        }
+    }
+}

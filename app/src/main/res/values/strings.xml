@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">LayarTV</string>
+    <string name="nav_home">Beranda</string>
+    <string name="nav_search">Cari Film</string>
+    <string name="nav_categories">Kategori</string>
+    <string name="nav_favorites">Favorit</string>
+    <string name="nav_portal">Mode Web TV</string>
+    <string name="nav_settings">Pengaturan</string>
+    <string name="action_watch_now">Tonton Sekarang</string>
+    <string name="action_add_favorite">Simpan Favorit</string>
+    <string name="action_remove_favorite">Hapus Favorit</string>
+    <string name="action_open_portal">Buka Mode Web TV</string>
+    <string name="action_retry">Muat Ulang</string>
+    <string name="action_back">Kembali</string>
+    <string name="search_hint">Cari judul film, serial, atau aktor...</string>
+    <string name="loading_catalog">Memuat film dari tv13.lk21official.cc…</string>
+    <string name="remote_hint_bar">Remote TV: Panah untuk Navigasi • OK untuk Pilih • Kembali untuk Mundur</string>
+    <string name="cursor_mode_on">Mode Kursor Aktif (Panah = Gerak, OK = Klik)</string>
+    <string name="cursor_mode_off">Mode Kontrol HUD</string>
+</resources>

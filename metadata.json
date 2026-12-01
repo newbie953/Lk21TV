@@ -1,0 +1,6 @@
+{
+  "name": "LayarTV",
+  "description": "Aplikasi nonton film Android TV menggunakan sumber tv13.lk21official.cc dengan dukungan penuh navigasi remote TV D-pad.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
