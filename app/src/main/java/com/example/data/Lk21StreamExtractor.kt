@@ -35,6 +35,14 @@ data class ExtractedJsStreams(
     val hasBlobVideo: Boolean = false
 )
 
+data class FastOkHttpExtractResult(
+    val resolvedStream: ResolvedVideoStream? = null,
+    val discoveredServers: List<StreamServer> = emptyList(),
+    val subtitles: List<SubtitleTrack> = emptyList(),
+    val nextEmbedUrl: String? = null,
+    val finalRefererUrl: String? = null
+)
+
 object Lk21StreamExtractor {
 
     private val mediaPathRegex = Regex(
@@ -101,6 +109,219 @@ object Lk21StreamExtractor {
         val reqHost = runCatching { URI(trimmed).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
         // Probe extensionless CDN / stream endpoints on external hosts
         return reqHost.isNotEmpty() && !reqHost.contains("lk21") && reqHost != pageHost?.lowercase(Locale.US)
+    }
+
+    private val htmlMediaUrlRegex = Regex(
+        """https?://[^\s"'<>\\)]+\.(?:m3u8|mpd|mp4|mkv|webm|flv|mov|ism|isml)(?:\?[^\s"'<>\\)]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlSubUrlRegex = Regex(
+        """https?://[^\s"'<>\\)]+\.(?:vtt|srt|ass|ssa)(?:\?[^\s"'<>\\)]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlIframeRegex = Regex(
+        """<iframe\b[^>]*?\b(?:src|data-src|data-lazy-src|data-embed)=["']([^"']+)["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlServerAttrRegex = Regex(
+        """<(?:a|button|li|option)\b[^>]*?\b(?:data-url|data-src|data-iframe|data-player|data-video|data-server|value)=["']([^"']+)["'][^>]*>([\s\S]*?)</(?:a|button|li|option)>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlEmbedLinkRegex = Regex(
+        """https?://[^\s"'<>\\]*(?:playeriframe|turbovip|turkvip|filemoon|vidhide|streamwish|hydrax|dood|rpmshare|upns|short\.ink)[^\s"'<>\\]*""",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal fun extractFromHtml(html: String, pageUrl: String): ExtractedJsStreams {
+        val cleanedHtml = html
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+            .replace("&#038;", "&")
+
+        val origin = runCatching {
+            val uri = URI(pageUrl)
+            "${uri.scheme}://${uri.authority}"
+        }.getOrElse { "" }
+
+        fun resolve(raw: String): String {
+            val u = raw.trim()
+            return when {
+                u.isEmpty() || u == "about:blank" || u.startsWith("data:") || u.startsWith("javascript:") || u.startsWith("blob:") -> ""
+                u.startsWith("//") -> "https:$u"
+                u.startsWith("/") && origin.isNotEmpty() -> "$origin$u"
+                u.startsWith("http") -> u
+                else -> ""
+            }
+        }
+
+        val streams = htmlMediaUrlRegex.findAll(cleanedHtml)
+            .map { it.value }
+            .filter { isDirectMediaUrl(it) }
+            .distinct()
+            .sortedBy { streamPriority(it) }
+            .take(10)
+            .toList()
+
+        val subs = htmlSubUrlRegex.findAll(cleanedHtml)
+            .map { it.value }
+            .filter { isSubtitleUrl(it) }
+            .distinct()
+            .take(6)
+            .map { SubtitleTrack(url = it, label = "Subtitle", mimeType = inferSubtitleMimeType(it)) }
+            .toList()
+
+        val iframes = htmlIframeRegex.findAll(cleanedHtml)
+            .map { resolve(it.groupValues[1]) }
+            .filter {
+                it.startsWith("http") &&
+                    !Lk21AdBlocker.isAdRequest(it) &&
+                    !it.contains("challenges.cloudflare", ignoreCase = true)
+            }
+            .distinct()
+            .take(6)
+            .toList()
+
+        val servers = mutableListOf<StreamServer>()
+        val serverSeen = linkedSetOf<String>()
+        fun addSrv(name: String, raw: String) {
+            val full = resolve(raw)
+            if (full.isBlank() || Lk21AdBlocker.isAdRequest(full)) return
+            if (Regex("""\.(jpg|jpeg|png|gif|webp|svg|ico|css|js)(\?|$|#)""", RegexOption.IGNORE_CASE).containsMatchIn(full)) return
+            if (serverSeen.add(full)) {
+                val clean = name.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                servers.add(
+                    StreamServer(
+                        name = clean.takeIf { it.isNotBlank() && it.length <= 30 } ?: "Server ${servers.size + 1}",
+                        url = full,
+                        quality = "HD"
+                    )
+                )
+            }
+        }
+
+        htmlServerAttrRegex.findAll(cleanedHtml).forEach { m ->
+            val u = m.groupValues[1]
+            if (u.startsWith("http") || u.startsWith("//") || u.startsWith("/embed") || u.startsWith("/player") || u.startsWith("/iframe")) {
+                addSrv(m.groupValues[2], u)
+            }
+        }
+        htmlEmbedLinkRegex.findAll(cleanedHtml).take(10).forEach { m ->
+            addSrv("Server LK21 ${servers.size + 1}", m.value)
+        }
+
+        return ExtractedJsStreams(
+            streams = streams,
+            subtitles = subs,
+            iframes = iframes,
+            servers = servers.take(12)
+        )
+    }
+
+    suspend fun fastExtractViaOkHttp(
+        client: OkHttpClient,
+        startUrl: String,
+        refererUrl: String,
+        userAgent: String,
+        blockedUrls: Set<String> = emptySet()
+    ): FastOkHttpExtractResult = withContext(Dispatchers.IO) {
+        val discoveredServers = mutableListOf<StreamServer>()
+        val discoveredSubs = mutableListOf<SubtitleTrack>()
+        var currentUrl = startUrl
+        var currentRef = refererUrl
+
+        for (hop in 0 until 2) {
+            val headers = buildHeadersForStream(currentUrl, currentRef, userAgent)
+            val reqBuilder = Request.Builder().url(currentUrl).get()
+            headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+
+            val hopResult = runCatching {
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) return@use null
+                    val finalUrl = resp.request.url.toString()
+                    val ct = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+
+                    // Direct video or playlist response on the URL itself
+                    val directMime = when {
+                        ct.contains("mpegurl") || ct.contains("x-mpegurl") -> MimeTypes.APPLICATION_M3U8 to "HLS"
+                        ct.contains("dash+xml") -> MimeTypes.APPLICATION_MPD to "DASH"
+                        ct.contains("video/mp4") -> MimeTypes.VIDEO_MP4 to "MP4"
+                        ct.contains("video/webm") -> MimeTypes.VIDEO_WEBM to "WebM"
+                        ct.contains("video/x-matroska") || ct.contains("matroska") -> MimeTypes.VIDEO_MATROSKA to "MKV"
+                        ct.contains("video/mp2t") -> MimeTypes.VIDEO_MP2T to "MPEG-TS"
+                        ct.startsWith("video/") -> ct.substringBefore(';') to "VIDEO"
+                        else -> null
+                    }
+                    if (directMime != null && !blockedUrls.contains(finalUrl)) {
+                        return@withContext FastOkHttpExtractResult(
+                            resolvedStream = buildResolvedStream(
+                                streamUrl = finalUrl,
+                                refererUrl = currentRef,
+                                userAgent = userAgent,
+                                subtitles = discoveredSubs.distinctBy { it.url },
+                                forcedMimeAndLabel = directMime
+                            ),
+                            discoveredServers = discoveredServers.distinctBy { it.url },
+                            subtitles = discoveredSubs.distinctBy { it.url }
+                        )
+                    }
+
+                    val body = resp.body?.string().orEmpty()
+                    if (body.trimStart().startsWith("#EXTM3U") && !blockedUrls.contains(finalUrl)) {
+                        return@withContext FastOkHttpExtractResult(
+                            resolvedStream = buildResolvedStream(
+                                streamUrl = finalUrl,
+                                refererUrl = currentRef,
+                                userAgent = userAgent,
+                                subtitles = discoveredSubs.distinctBy { it.url },
+                                forcedMimeAndLabel = MimeTypes.APPLICATION_M3U8 to "HLS"
+                            ),
+                            discoveredServers = discoveredServers.distinctBy { it.url },
+                            subtitles = discoveredSubs.distinctBy { it.url }
+                        )
+                    }
+
+                    finalUrl to extractFromHtml(body, finalUrl)
+                }
+            }.getOrNull() ?: break
+
+            val (resolvedPageUrl, parsed) = hopResult
+            discoveredServers.addAll(parsed.servers)
+            discoveredSubs.addAll(parsed.subtitles)
+
+            val directStream = parsed.streams.firstOrNull { !blockedUrls.contains(it) }
+            if (directStream != null) {
+                return@withContext FastOkHttpExtractResult(
+                    resolvedStream = buildResolvedStream(
+                        streamUrl = directStream,
+                        refererUrl = resolvedPageUrl,
+                        userAgent = userAgent,
+                        subtitles = discoveredSubs.distinctBy { it.url }
+                    ),
+                    discoveredServers = discoveredServers.distinctBy { it.url },
+                    subtitles = discoveredSubs.distinctBy { it.url }
+                )
+            }
+
+            val nextTarget = parsed.iframes.firstOrNull { it != resolvedPageUrl }
+                ?: parsed.servers.map { it.url }.firstOrNull { it != resolvedPageUrl && it != startUrl }
+            if (nextTarget == null) {
+                return@withContext FastOkHttpExtractResult(
+                    discoveredServers = discoveredServers.distinctBy { it.url },
+                    subtitles = discoveredSubs.distinctBy { it.url },
+                    nextEmbedUrl = resolvedPageUrl.takeIf { it != startUrl },
+                    finalRefererUrl = currentRef
+                )
+            }
+            currentRef = resolvedPageUrl
+            currentUrl = nextTarget
+        }
+
+        FastOkHttpExtractResult(
+            discoveredServers = discoveredServers.distinctBy { it.url },
+            subtitles = discoveredSubs.distinctBy { it.url },
+            nextEmbedUrl = currentUrl.takeIf { it != startUrl },
+            finalRefererUrl = currentRef
+        )
     }
 
     suspend fun probeMediaContentType(

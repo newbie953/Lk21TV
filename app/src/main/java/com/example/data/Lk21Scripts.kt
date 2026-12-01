@@ -372,6 +372,78 @@ object Lk21Scripts {
         })();
     """.trimIndent()
 
+    val inspectVideoAdStateJs: String = """
+        (function() {
+            try {
+                var skipSelectors = '.jw-skip, .vjs-skip-button, .vjs-skip-ad, .plyr__control[data-plyr="skip"], [class*="skip-ad"], [class*="skipAd"], [id*="skip-ad"], [id*="skipAd"]';
+                var hasSkipBtn = !!document.querySelector(skipSelectors);
+                if (!hasSkipBtn) {
+                    var btns = document.querySelectorAll('button, a, div[role="button"], span[role="button"]');
+                    for (var i = 0; i < btns.length; i++) {
+                        var t = (btns[i].innerText || btns[i].textContent || '').trim().toLowerCase();
+                        if (/^(skip|skip ad|skip ads|lewati|lewati iklan|tutup iklan)$/.test(t)) {
+                            hasSkipBtn = true;
+                            break;
+                        }
+                    }
+                }
+                var adContainer = !!document.querySelector('.jw-flag-ads, .vjs-ad-playing, .ad-showing, [class*="ad-overlay"], [id*="ad-overlay"], [class*="vast-ad"]');
+                var v = document.querySelector('video');
+                var dur = (v && !isNaN(v.duration) && isFinite(v.duration)) ? v.duration : -1;
+                var cur = (v && !isNaN(v.currentTime)) ? v.currentTime : 0;
+                var shortPreRoll = dur > 2 && dur <= 90;
+                return JSON.stringify({
+                    hasAd: hasSkipBtn || adContainer || shortPreRoll,
+                    hasSkipButton: hasSkipBtn,
+                    duration: dur,
+                    currentTime: cur
+                });
+            } catch (e) {
+                return JSON.stringify({ hasAd: false, hasSkipButton: false, duration: -1, currentTime: 0 });
+            }
+        })();
+    """.trimIndent()
+
+    val skipVideoAdJs: String = """
+        (function() {
+            var acted = false;
+            try {
+                var skipSelectors = '.jw-skip, .vjs-skip-button, .vjs-skip-ad, .plyr__control[data-plyr="skip"], [class*="skip-ad"], [class*="skipAd"], [id*="skip-ad"], [id*="skipAd"], .close-ad, [class*="close-ad"], [id*="close-ad"]';
+                document.querySelectorAll(skipSelectors).forEach(function(el) {
+                    try { el.click(); acted = true; } catch (e) {}
+                });
+                document.querySelectorAll('button, a, div[role="button"], span[role="button"]').forEach(function(el) {
+                    var t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (/^(skip|skip ad|skip ads|lewati|lewati iklan|tutup iklan|close ad)$/.test(t)) {
+                        try { el.click(); acted = true; } catch (e) {}
+                    }
+                });
+                document.querySelectorAll('[class*="ad-overlay"], [id*="ad-overlay"], [class*="vast-blocker"], [class*="ad-banner"], [id*="ad-container"]').forEach(function(el) {
+                    if (!el.querySelector('video')) {
+                        el.style.display = 'none';
+                        acted = true;
+                    }
+                });
+                var v = document.querySelector('video');
+                if (v) {
+                    var dur = (!isNaN(v.duration) && isFinite(v.duration)) ? v.duration : 0;
+                    if (dur > 2 && dur <= 90) {
+                        v.currentTime = Math.max(0, dur - 0.15);
+                        acted = true;
+                    } else if (!isNaN(v.currentTime)) {
+                        v.currentTime = v.currentTime + 20;
+                        acted = true;
+                    }
+                    if (v.paused) {
+                        var p = v.play();
+                        if (p && p.catch) p.catch(function(){});
+                    }
+                }
+            } catch (e) {}
+            return acted ? 'skipped' : 'none';
+        })();
+    """.trimIndent()
+
     val enterFullscreenPlayerJs: String = """
         (function() {
             try {

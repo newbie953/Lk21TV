@@ -216,9 +216,16 @@ fun TvPlayerScreen(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var subtitlesEnabled by remember { mutableStateOf(true) }
 
+    var skipAdDismissed by remember(streamUrl, retryCounter) { mutableStateOf(false) }
+    var webViewAdDetected by remember(streamUrl, retryCounter) { mutableStateOf(false) }
+    var skipBannerMessage by remember(streamUrl, retryCounter) { mutableStateOf<String?>(null) }
+
     val discoveredSubs = remember(streamUrl, retryCounter) { mutableStateListOf<SubtitleTrack>() }
     val followedIframes = remember(streamUrl, retryCounter) { mutableSetOf<String>() }
     val probedUrls = remember(streamUrl, retryCounter) {
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    }
+    val blockedAdStreamUrls = remember(detailPageUrl) {
         java.util.Collections.synchronizedSet(mutableSetOf<String>())
     }
 
@@ -254,8 +261,8 @@ fun TvPlayerScreen(
         OkHttpClient.Builder()
             .followRedirects(true)
             .followSslRedirects(true)
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
@@ -373,7 +380,115 @@ fun TvPlayerScreen(
             .build()
     }
 
-    // Extract video stream from LK21's built-in servers
+    LaunchedEffect(skipBannerMessage) {
+        if (skipBannerMessage != null) {
+            delay(2_500L)
+            skipBannerMessage = null
+        }
+    }
+
+    LaunchedEffect(isolatedBlobVideoActive, streamUrl, retryCounter) {
+        while (isolatedBlobVideoActive) {
+            delay(2_000L)
+            val wv = snifferHolder.instance ?: continue
+            runCatching {
+                wv.evaluateJavascript(Lk21Scripts.inspectVideoAdStateJs) { raw ->
+                    val cleaned = raw?.trim().orEmpty()
+                    val hasAdNow = cleaned.contains("\"hasAd\":true")
+                    if (hasAdNow && !webViewAdDetected) {
+                        webViewAdDetected = true
+                        skipAdDismissed = false
+                    } else if (!hasAdNow && webViewAdDetected) {
+                        webViewAdDetected = false
+                    }
+                }
+            }
+        }
+    }
+
+    val isPlaybackActive = (resolvedStream != null || isolatedBlobVideoActive) && !isResolving && playerError == null
+    val isShortPreRollClip = resolvedStream != null && durationMs in 3_000L..90_000L
+    val isOpeningWindow = (resolvedStream != null && currentPosMs < 90_000L) || isolatedBlobVideoActive
+    val showFloatingSkipAd = isPlaybackActive && !hudVisible && !skipAdDismissed &&
+        (webViewAdDetected || isShortPreRollClip || isOpeningWindow)
+
+    fun performSkipAd() {
+        skipAdDismissed = true
+        if (isolatedBlobVideoActive) {
+            runCatching { snifferHolder.instance?.evaluateJavascript(Lk21Scripts.skipVideoAdJs, null) }
+            webViewAdDetected = false
+            skipBannerMessage = "Iklan video dilewati"
+        } else if (resolvedStream != null) {
+            val activeUrl = resolvedStream?.url
+            if (isShortPreRollClip && activeUrl != null) {
+                blockedAdStreamUrls.add(activeUrl)
+                val nextIdx = currentServersState.indices.firstOrNull { !triedServerIndices.contains(it) }
+                if (nextIdx != null) {
+                    skipBannerMessage = "Melewati video iklan, membuka server utama…"
+                    onSwitchServer(nextIdx)
+                } else {
+                    resolvedStream = null
+                    snifferHolder.lastRequestKey = ""
+                    retryCounter++
+                    skipBannerMessage = "Melewati video iklan…"
+                }
+            } else {
+                val maxDur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                exoPlayer.seekTo((exoPlayer.currentPosition + 20_000L).coerceAtMost(maxDur))
+                skipBannerMessage = "Iklan dilewati (+20 detik)"
+            }
+        }
+    }
+
+    fun handleExtractedJson(wv: WebView, raw: String?) {
+        if (resolvedStream != null) return
+        val extracted = Lk21StreamExtractor.parseExtractedJson(raw)
+
+        if (extracted.hasBlobVideo) {
+            hasSeenBlobVideo = true
+        }
+
+        extracted.subtitles.forEach { sub ->
+            if (discoveredSubs.none { it.url == sub.url }) {
+                discoveredSubs.add(sub)
+            }
+        }
+
+        if (extracted.servers.isNotEmpty()) {
+            onServersDiscovered(extracted.servers)
+        }
+
+        val firstStream = extracted.streams.firstOrNull { !blockedAdStreamUrls.contains(it) }
+        if (firstStream != null) {
+            val ref = snifferHolder.activePageUrl.ifBlank { wv.url ?: streamUrl }
+            resolvedStream = Lk21StreamExtractor.buildResolvedStream(
+                streamUrl = firstStream,
+                refererUrl = ref,
+                userAgent = userAgent,
+                subtitles = discoveredSubs.toList()
+            )
+            runCatching { wv.stopLoading() }
+            return
+        }
+
+        val candidateNext = extracted.iframes.firstOrNull { !followedIframes.contains(it) }
+            ?: extracted.servers.map { it.url }
+                .firstOrNull { url ->
+                    url != streamUrl &&
+                        url != detailPageUrl &&
+                        !followedIframes.contains(url)
+                }
+
+        if (candidateNext != null && followedIframes.size < 3) {
+            followedIframes.add(candidateNext)
+            resolveStatus = "Membuka sumber pemutar LK21…"
+            val ref = snifferHolder.activePageUrl.ifBlank { wv.url ?: detailPageUrl }
+            snifferHolder.activePageUrl = candidateNext
+            runCatching { wv.loadUrl(candidateNext, mapOf("Referer" to ref)) }
+        }
+    }
+
+    // Fast OkHttp pre-extraction + accelerated WebView extraction from LK21 servers
     LaunchedEffect(streamUrl, retryCounter, snifferWebView) {
         triedServerIndices.add(selectedServerIndex)
 
@@ -388,31 +503,57 @@ fun TvPlayerScreen(
             return@LaunchedEffect
         }
 
-        val wv = snifferWebView ?: return@LaunchedEffect
-        val reqKey = "$streamUrl#$retryCounter"
-        if (snifferHolder.lastRequestKey != reqKey) {
-            snifferHolder.lastRequestKey = reqKey
-            snifferHolder.activePageUrl = streamUrl
-            val ref = if (streamUrl == detailPageUrl) baseUrl else detailPageUrl
-            runCatching {
-                exoPlayer.stop()
-                wv.stopLoading()
-                wv.loadUrl(streamUrl, mapOf("Referer" to ref))
-            }
-        }
-
         isResolving = true
         playerError = null
         val activeSrvName = servers.getOrNull(selectedServerIndex)?.name ?: "Server LK21"
         resolveStatus = "Mengekstrak aliran video dari $activeSrvName…"
 
-        for (step in 1..12) {
+        // 1) Fast parallel-friendly OkHttp pre-flight before waiting for full WebView DOM/JS
+        val initialRef = if (streamUrl == detailPageUrl) baseUrl else detailPageUrl
+        val fastResult = Lk21StreamExtractor.fastExtractViaOkHttp(
+            client = okHttpClient,
+            startUrl = streamUrl,
+            refererUrl = initialRef,
+            userAgent = userAgent,
+            blockedUrls = blockedAdStreamUrls
+        )
+        fastResult.subtitles.forEach { sub ->
+            if (discoveredSubs.none { it.url == sub.url }) discoveredSubs.add(sub)
+        }
+        if (fastResult.discoveredServers.isNotEmpty()) {
+            onServersDiscovered(fastResult.discoveredServers)
+        }
+        if (fastResult.resolvedStream != null) {
+            resolvedStream = fastResult.resolvedStream
+            isResolving = false
+            return@LaunchedEffect
+        }
+
+        val wv = snifferWebView ?: return@LaunchedEffect
+        val targetLoadUrl = fastResult.nextEmbedUrl ?: streamUrl
+        val targetRef = fastResult.finalRefererUrl ?: initialRef
+        val reqKey = "$streamUrl#$retryCounter"
+        if (snifferHolder.lastRequestKey != reqKey) {
+            snifferHolder.lastRequestKey = reqKey
+            snifferHolder.activePageUrl = targetLoadUrl
+            if (targetLoadUrl != streamUrl) {
+                followedIframes.add(targetLoadUrl)
+            }
+            runCatching {
+                exoPlayer.stop()
+                wv.stopLoading()
+                wv.loadUrl(targetLoadUrl, mapOf("Referer" to targetRef))
+            }
+        }
+
+        var blobSeenTicks = 0
+        for (step in 1..16) {
             if (resolvedStream != null || isolatedBlobVideoActive || playerError != null) break
-            delay(1_000L)
+            delay(350L)
             if (resolvedStream != null || isolatedBlobVideoActive || playerError != null) break
 
-            // Simulate a real center tap on embed players that require an isTrusted gesture to reveal their stream
-            if (step == 2 || step == 5) {
+            // Simulate an earlier isTrusted center tap for embed players that hold back streams until tapped
+            if (step == 2 || step == 6) {
                 if (wv.width > 20 && wv.height > 20) {
                     runCatching {
                         dispatchTouchClickToWebView(wv, wv.width / 2f, wv.height / 2f)
@@ -421,57 +562,22 @@ fun TvPlayerScreen(
             }
 
             wv.evaluateJavascript(Lk21Scripts.extractDirectStreamJs) { raw ->
-                if (resolvedStream != null) return@evaluateJavascript
-                val extracted = Lk21StreamExtractor.parseExtractedJson(raw)
+                handleExtractedJson(wv, raw)
+            }
 
-                if (extracted.hasBlobVideo) {
-                    hasSeenBlobVideo = true
-                }
-
-                extracted.subtitles.forEach { sub ->
-                    if (discoveredSubs.none { it.url == sub.url }) {
-                        discoveredSubs.add(sub)
-                    }
-                }
-
-                if (extracted.servers.isNotEmpty()) {
-                    onServersDiscovered(extracted.servers)
-                }
-
-                val firstStream = extracted.streams.firstOrNull()
-                if (firstStream != null) {
-                    val ref = snifferHolder.activePageUrl.ifBlank { wv.url ?: streamUrl }
-                    resolvedStream = Lk21StreamExtractor.buildResolvedStream(
-                        streamUrl = firstStream,
-                        refererUrl = ref,
-                        userAgent = userAgent,
-                        subtitles = discoveredSubs.toList()
-                    )
-                    runCatching { wv.stopLoading() }
-                    return@evaluateJavascript
-                }
-
-                val candidateNext = extracted.iframes.firstOrNull { !followedIframes.contains(it) }
-                    ?: extracted.servers.map { it.url }
-                        .firstOrNull { url ->
-                            url != streamUrl &&
-                                url != detailPageUrl &&
-                                !followedIframes.contains(url)
-                        }
-
-                if (candidateNext != null && followedIframes.size < 3) {
-                    followedIframes.add(candidateNext)
-                    resolveStatus = "Membuka sumber pemutar LK21…"
-                    val ref = snifferHolder.activePageUrl.ifBlank { wv.url ?: detailPageUrl }
-                    snifferHolder.activePageUrl = candidateNext
-                    runCatching { wv.loadUrl(candidateNext, mapOf("Referer" to ref)) }
+            if (hasSeenBlobVideo && resolvedStream == null) {
+                blobSeenTicks++
+                if (blobSeenTicks >= 3) {
+                    isolatedBlobVideoActive = true
+                    isResolving = false
+                    runCatching { wv.evaluateJavascript(Lk21Scripts.enterFullscreenPlayerJs, null) }
+                    break
                 }
             }
         }
 
-        if (resolvedStream == null && playerError == null) {
+        if (resolvedStream == null && !isolatedBlobVideoActive && playerError == null) {
             if (hasSeenBlobVideo) {
-                // Server uses encrypted MSE / P2P blob playback; isolate ONLY the fullscreen video element cleanly
                 isolatedBlobVideoActive = true
                 isResolving = false
                 runCatching { wv.evaluateJavascript(Lk21Scripts.enterFullscreenPlayerJs, null) }
@@ -604,9 +710,18 @@ fun TvPlayerScreen(
                                     hudInteractionTick++
                                     true
                                 }
-                                ev.key == Key.DirectionUp || ev.key == Key.DirectionDown || isRemoteConfirmKey(ev.key) -> {
+                                ev.key == Key.DirectionUp || ev.key == Key.DirectionDown -> {
                                     hudVisible = true
                                     hudInteractionTick++
+                                    true
+                                }
+                                isRemoteConfirmKey(ev.key) -> {
+                                    if (showFloatingSkipAd) {
+                                        performSkipAd()
+                                    } else {
+                                        hudVisible = true
+                                        hudInteractionTick++
+                                    }
                                     true
                                 }
                                 else -> false
@@ -676,7 +791,10 @@ fun TvPlayerScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val reqUrl = request?.url?.toString()
-                                if (adBlockEnabled && Lk21AdBlocker.isAdRequest(reqUrl)) {
+                                val lower = reqUrl?.lowercase().orEmpty()
+                                val isFontAsset = lower.contains(".woff") || lower.contains(".ttf") ||
+                                    lower.contains(".otf") || lower.contains(".eot")
+                                if (isFontAsset || (adBlockEnabled && Lk21AdBlocker.isAdRequest(reqUrl))) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
                                 if (reqUrl != null && Lk21StreamExtractor.isSubtitleUrl(reqUrl)) {
@@ -691,7 +809,11 @@ fun TvPlayerScreen(
                                             )
                                         }
                                     }
-                                } else if (reqUrl != null && Lk21StreamExtractor.isDirectMediaUrl(reqUrl) && resolvedStream == null) {
+                                } else if (reqUrl != null &&
+                                    !blockedAdStreamUrls.contains(reqUrl) &&
+                                    Lk21StreamExtractor.isDirectMediaUrl(reqUrl) &&
+                                    resolvedStream == null
+                                ) {
                                     val ref = request.requestHeaders?.get("Referer")
                                         ?.takeIf { it.startsWith("http") }
                                         ?: snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
@@ -707,6 +829,7 @@ fun TvPlayerScreen(
                                         }
                                     }
                                 } else if (reqUrl != null &&
+                                    !blockedAdStreamUrls.contains(reqUrl) &&
                                     resolvedStream == null &&
                                     probedUrls.size < 18 &&
                                     Lk21StreamExtractor.shouldProbeContentType(
@@ -738,7 +861,11 @@ fun TvPlayerScreen(
 
                             override fun onLoadResource(view: WebView?, url: String?) {
                                 super.onLoadResource(view, url)
-                                if (url != null && Lk21StreamExtractor.isDirectMediaUrl(url) && resolvedStream == null) {
+                                if (url != null &&
+                                    !blockedAdStreamUrls.contains(url) &&
+                                    Lk21StreamExtractor.isDirectMediaUrl(url) &&
+                                    resolvedStream == null
+                                ) {
                                     val ref = snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
                                     view?.post {
                                         if (resolvedStream == null) {
@@ -760,6 +887,13 @@ fun TvPlayerScreen(
                                     snifferHolder.activePageUrl = url
                                 }
                                 runCatching { view?.evaluateJavascript(Lk21Scripts.streamHookJs, null) }
+                                if (resolvedStream == null && !isolatedBlobVideoActive && view != null) {
+                                    runCatching {
+                                        view.evaluateJavascript(Lk21Scripts.extractDirectStreamJs) { raw ->
+                                            handleExtractedJson(view, raw)
+                                        }
+                                    }
+                                }
                                 if (isolatedBlobVideoActive) {
                                     runCatching { view?.evaluateJavascript(Lk21Scripts.enterFullscreenPlayerJs, null) }
                                 }
@@ -1101,6 +1235,75 @@ fun TvPlayerScreen(
             }
         }
 
+        // Floating "Skip Iklan" Overlay Pill on Video (D-pad OK or click/tap)
+        AnimatedVisibility(
+            visible = showFloatingSkipAd,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 36.dp, bottom = 36.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = CinemaObsidian.copy(alpha = 0.88f),
+                border = BorderStroke(1.5.dp, CinemaGold.copy(alpha = 0.85f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TvActionButton(
+                        label = if (isShortPreRollClip || webViewAdDetected) "Skip Iklan • OK" else "Skip Iklan (+20d)",
+                        icon = Icons.Filled.SkipNext,
+                        isPrimary = true,
+                        onClick = { performSkipAd() },
+                        testTag = "player_skip_ad_floating"
+                    )
+                    TvActionButton(
+                        label = "Tutup",
+                        onClick = { skipAdDismissed = true },
+                        testTag = "player_skip_ad_dismiss"
+                    )
+                }
+            }
+        }
+
+        // Confirmation Banner after skipping ad
+        AnimatedVisibility(
+            visible = skipBannerMessage != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 24.dp, end = 28.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CinemaSurface.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, CinemaEmerald.copy(alpha = 0.7f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.SkipNext,
+                        contentDescription = null,
+                        tint = CinemaEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = skipBannerMessage.orEmpty(),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary
+                    )
+                }
+            }
+        }
+
         // Translucent Android TV Cinema HUD
         AnimatedVisibility(
             visible = hudVisible && playerError == null && !isResolving,
@@ -1342,6 +1545,17 @@ fun TvPlayerScreen(
                                         testTag = "player_forward_30"
                                     )
                                 }
+                            }
+                            item {
+                                TvActionButton(
+                                    label = "Skip Iklan",
+                                    icon = Icons.Filled.SkipNext,
+                                    onClick = {
+                                        hudInteractionTick++
+                                        performSkipAd()
+                                    },
+                                    testTag = "player_skip_ad_hud"
+                                )
                             }
                             item {
                                 TvActionButton(

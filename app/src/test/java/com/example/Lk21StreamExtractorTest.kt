@@ -117,4 +117,27 @@ class Lk21StreamExtractorTest {
         assertEquals("TURBOVIP", parsed.servers[0].name)
         assertEquals("P2P", parsed.servers[1].name)
     }
+
+    @Test
+    fun extractsStreamsIframesAndServersFromHtml() {
+        val html = """
+            <html>
+              <body>
+                <div id="loadProviders">
+                  <a data-url="https://playeriframe.shop/iframe.php?url=xyz&sv=turbovip">TURBOVIP</a>
+                </div>
+                <iframe src="https://playeriframe.shop/iframe.php?url=xyz"></iframe>
+                <script>
+                  var file = "https:\/\/cdn.site\/hls\/master.m3u8?token=fast";
+                  var sub = "https://cdn.site/subs/indo.vtt";
+                </script>
+              </body>
+            </html>
+        """.trimIndent()
+        val parsed = Lk21StreamExtractor.extractFromHtml(html, "https://tv13.lk21official.cc/film-1/")
+        assertEquals("https://cdn.site/hls/master.m3u8?token=fast", parsed.streams.first())
+        assertEquals("https://cdn.site/subs/indo.vtt", parsed.subtitles.first().url)
+        assertEquals("https://playeriframe.shop/iframe.php?url=xyz", parsed.iframes.first())
+        assertEquals("TURBOVIP", parsed.servers.first().name)
+    }
 }

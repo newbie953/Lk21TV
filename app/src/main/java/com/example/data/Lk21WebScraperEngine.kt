@@ -185,7 +185,7 @@ class Lk21WebScraperEngine(context: Context) {
                     }
                 }
             }
-            delay(1000)
+            delay(450)
             attempts++
         }
 
@@ -227,7 +227,7 @@ class Lk21WebScraperEngine(context: Context) {
                     }
                 }
             }
-            delay(950)
+            delay(400)
             attempts++
         }
 
@@ -287,7 +287,7 @@ class Lk21WebScraperEngine(context: Context) {
                         } else {
                             val r = Runnable { safeResume(true) }
                             pendingRunnable = r
-                            mainHandler.postDelayed(r, 650)
+                            mainHandler.postDelayed(r, 250)
                         }
                     }
 
