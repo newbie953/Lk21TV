@@ -97,7 +97,11 @@ object Lk21StreamExtractor {
         return mediaPathRegex.containsMatchIn(trimmed) || streamingEndpointRegex.containsMatchIn(trimmed)
     }
 
-    fun shouldProbeContentType(url: String?, pageHost: String? = null): Boolean {
+    fun shouldProbeContentType(
+        url: String?,
+        pageHost: String? = null,
+        baseSiteHost: String? = null
+    ): Boolean {
         if (url.isNullOrBlank()) return false
         val trimmed = url.trim()
         if (!trimmed.startsWith("http", ignoreCase = true)) return false
@@ -107,8 +111,15 @@ object Lk21StreamExtractor {
         if (trimmed.contains("challenges.cloudflare.com", ignoreCase = true)) return false
         if (probeCandidateRegex.containsMatchIn(trimmed)) return true
         val reqHost = runCatching { URI(trimmed).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
+        val normalizedBaseHost = baseSiteHost?.lowercase(Locale.US)?.removePrefix("www.")
+        val normalizedReqHost = reqHost.removePrefix("www.")
+        val isSourceHost = !normalizedBaseHost.isNullOrBlank() &&
+            (normalizedReqHost == normalizedBaseHost || normalizedReqHost.endsWith(".$normalizedBaseHost"))
         // Probe extensionless CDN / stream endpoints on external hosts
-        return reqHost.isNotEmpty() && !reqHost.contains("lk21") && reqHost != pageHost?.lowercase(Locale.US)
+        return reqHost.isNotEmpty() &&
+            !reqHost.contains("lk21") &&
+            !isSourceHost &&
+            reqHost != pageHost?.lowercase(Locale.US)
     }
 
     private val htmlMediaUrlRegex = Regex(
@@ -124,13 +135,60 @@ object Lk21StreamExtractor {
         RegexOption.IGNORE_CASE
     )
     private val htmlServerAttrRegex = Regex(
-        """<(?:a|button|li|option)\b[^>]*?\b(?:data-url|data-src|data-iframe|data-player|data-video|data-server|value)=["']([^"']+)["'][^>]*>([\s\S]*?)</(?:a|button|li|option)>""",
+        """<(?:a|button|li|option|span|div)\b[^>]*?\b(?:data-url|data-src|data-href|data-link|data-iframe|data-player|data-video|data-server|data-embed|value)=["']([^"']+)["'][^>]*>([\s\S]*?)</(?:a|button|li|option|span|div)>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlAnchorServerRegex = Regex(
+        """<a\b([^>]*\bhref=["']([^"']+)["'][^>]*)>([\s\S]*?)</a>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlOnclickServerRegex = Regex(
+        """<(?:a|button|li|span|div)\b[^>]*\bonclick=["'][^"']*?(https?://[^"'\s)]+|/(?:embed|player|iframe|watch|stream)[^"'\s)]*)[^"']*["'][^>]*>([\s\S]*?)</(?:a|button|li|span|div)>""",
         RegexOption.IGNORE_CASE
     )
     private val htmlEmbedLinkRegex = Regex(
-        """https?://[^\s"'<>\\]*(?:playeriframe|turbovip|turkvip|filemoon|vidhide|streamwish|hydrax|dood|rpmshare|upns|short\.ink)[^\s"'<>\\]*""",
+        """https?://[^\s"'<>\\]*(?:playeriframe|turbovip|turkvip|filemoon|vidhide|streamwish|hydrax|dood|rpmshare|upns|short\.ink|emturbo|smoothpre|cast|p2p)[^\s"'<>\\]*""",
         RegexOption.IGNORE_CASE
     )
+    private val nonMovieEmbedRegex = Regex(
+        """(challenges\.cloudflare|facebook|twitter|instagram|whatsapp|t\.me|googletagmanager|google-analytics|recaptcha|youtube\.com|youtu\.be|vimeo\.com|disqus\.com|gravatar\.com|wp-json|oembed|doubleclick|googlesyndication)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun inferServerName(url: String, fallbackIndex: Int): String {
+        val lower = url.lowercase(Locale.US)
+        val queryProvider = Regex("""(?:[?&](?:sv|server|provider|mirror|p)=)([a-z0-9_-]{2,24})""", RegexOption.IGNORE_CASE)
+            .find(lower)?.groupValues?.getOrNull(1)
+        if (!queryProvider.isNullOrBlank()) {
+            return queryProvider.uppercase(Locale.US)
+        }
+        val known = listOf(
+            "turbovip" to "TURBOVIP",
+            "turkvip" to "TURKVIP",
+            "hydrax" to "HYDRAX",
+            "filemoon" to "FILEMOON",
+            "vidhide" to "VIDHIDE",
+            "streamwish" to "STREAMWISH",
+            "emturbo" to "EMTURBO",
+            "smoothpre" to "SMOOTHPRE",
+            "rpmshare" to "RPMSHARE",
+            "upns" to "UPNS",
+            "dood" to "DOODSTREAM",
+            "streamtape" to "STREAMTAPE",
+            "mixdrop" to "MIXDROP",
+            "voe.sx" to "VOE",
+            "fembed" to "FEMBED",
+            "p2p" to "P2P",
+            "cast" to "CAST",
+            "playeriframe" to "Player LK21"
+        )
+        known.firstOrNull { (key, _) -> lower.contains(key) }?.let { return it.second }
+        val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+            .removePrefix("www.")
+            .substringBefore('.')
+            .trim()
+        return if (host.length in 2..18) host.uppercase(Locale.US) else "Server $fallbackIndex"
+    }
 
     internal fun extractFromHtml(html: String, pageUrl: String): ExtractedJsStreams {
         val cleanedHtml = html
@@ -156,7 +214,7 @@ object Lk21StreamExtractor {
 
         val streams = htmlMediaUrlRegex.findAll(cleanedHtml)
             .map { it.value }
-            .filter { isDirectMediaUrl(it) }
+            .filter { isDirectMediaUrl(it) && !Lk21AdBlocker.isSpamOrAdContent(null, it) }
             .distinct()
             .sortedBy { streamPriority(it) }
             .take(10)
@@ -174,8 +232,8 @@ object Lk21StreamExtractor {
             .map { resolve(it.groupValues[1]) }
             .filter {
                 it.startsWith("http") &&
-                    !Lk21AdBlocker.isAdRequest(it) &&
-                    !it.contains("challenges.cloudflare", ignoreCase = true)
+                    !Lk21AdBlocker.isSpamOrAdContent(null, it) &&
+                    !nonMovieEmbedRegex.containsMatchIn(it)
             }
             .distinct()
             .take(6)
@@ -185,13 +243,16 @@ object Lk21StreamExtractor {
         val serverSeen = linkedSetOf<String>()
         fun addSrv(name: String, raw: String) {
             val full = resolve(raw)
-            if (full.isBlank() || Lk21AdBlocker.isAdRequest(full)) return
+            if (full.isBlank() || Lk21AdBlocker.isSpamOrAdContent(name, full)) return
+            if (nonMovieEmbedRegex.containsMatchIn(full)) return
             if (Regex("""\.(jpg|jpeg|png|gif|webp|svg|ico|css|js)(\?|$|#)""", RegexOption.IGNORE_CASE).containsMatchIn(full)) return
             if (serverSeen.add(full)) {
                 val clean = name.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                val label = clean.takeIf { it.isNotBlank() && it.length <= 30 }
+                    ?: inferServerName(full, servers.size + 1)
                 servers.add(
                     StreamServer(
-                        name = clean.takeIf { it.isNotBlank() && it.length <= 30 } ?: "Server ${servers.size + 1}",
+                        name = label,
                         url = full,
                         quality = "HD"
                     )
@@ -205,8 +266,28 @@ object Lk21StreamExtractor {
                 addSrv(m.groupValues[2], u)
             }
         }
-        htmlEmbedLinkRegex.findAll(cleanedHtml).take(10).forEach { m ->
-            addSrv("Server LK21 ${servers.size + 1}", m.value)
+        htmlAnchorServerRegex.findAll(cleanedHtml).forEach { m ->
+            val attrs = m.groupValues[1]
+            val href = m.groupValues[2]
+            val label = m.groupValues[3]
+            val isServerTarget = attrs.contains("target=\"iframe\"", ignoreCase = true) ||
+                attrs.contains("target='iframe'", ignoreCase = true) ||
+                attrs.contains("target=\"player\"", ignoreCase = true) ||
+                attrs.contains("target='player'", ignoreCase = true)
+            val isEmbedHref = htmlEmbedLinkRegex.containsMatchIn(href) ||
+                Regex("""/(embed|player|iframe)\b|[?&](?:sv|server|mirror|provider)=""", RegexOption.IGNORE_CASE).containsMatchIn(href)
+            if ((isServerTarget || isEmbedHref) && (href.startsWith("http") || href.startsWith("//") || href.startsWith("/"))) {
+                addSrv(label, href)
+            }
+        }
+        htmlOnclickServerRegex.findAll(cleanedHtml).forEach { m ->
+            addSrv(m.groupValues[2], m.groupValues[1])
+        }
+        iframes.forEach { iframeUrl ->
+            addSrv(inferServerName(iframeUrl, servers.size + 1), iframeUrl)
+        }
+        htmlEmbedLinkRegex.findAll(cleanedHtml).take(12).forEach { m ->
+            addSrv(inferServerName(m.value, servers.size + 1), m.value)
         }
 
         return ExtractedJsStreams(
@@ -526,6 +607,19 @@ object Lk21StreamExtractor {
         }.getOrElse {
             ExtractedJsStreams(emptyList(), emptyList(), emptyList(), emptyList(), false)
         }
+    }
+
+    fun parseAutoPlayState(raw: String?): Pair<Boolean, Boolean> {
+        if (raw.isNullOrBlank() || raw == "null") return false to false
+        val firstParsed = runCatching { MiniJsonReader(raw.trim()).readValue() }.getOrNull()
+        val rootObj = when (firstParsed) {
+            is String -> runCatching { MiniJsonReader(firstParsed.trim()).readValue() as? Map<*, *> }.getOrNull()
+            is Map<*, *> -> firstParsed
+            else -> null
+        } ?: return false to false
+        val playing = rootObj["playing"] as? Boolean ?: false
+        val hasVideo = rootObj["hasVideo"] as? Boolean ?: false
+        return playing to hasVideo
     }
 
     private class MiniJsonReader(private val input: String) {

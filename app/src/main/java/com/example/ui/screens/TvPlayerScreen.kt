@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
@@ -32,18 +31,25 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AspectRatio
@@ -61,7 +67,6 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -90,6 +95,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -100,6 +106,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -137,6 +146,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import java.util.Locale
@@ -152,6 +162,15 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+private fun normalizeUrlKey(url: String?): String {
+    if (url.isNullOrBlank()) return ""
+    return url.trim()
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .removePrefix("www.")
+        .trimEnd('/')
 }
 
 private enum class TvResizeOption(val label: String, val mode: Int) {
@@ -171,7 +190,6 @@ fun TvPlayerScreen(
     detailPageUrl: String,
     baseUrl: String,
     adBlockEnabled: Boolean,
-    cursorSpeed: Float,
     onSwitchServer: (Int) -> Unit,
     onServersDiscovered: (List<StreamServer>) -> Unit,
     onBack: () -> Unit,
@@ -181,6 +199,9 @@ fun TvPlayerScreen(
     val view = LocalView.current
     val coroutineScope = rememberCoroutineScope()
     val userAgent = remember(context) { Lk21WebScraperEngine.buildCompatibleUserAgent(context) }
+    val baseHost = remember(baseUrl) {
+        runCatching { Uri.parse(baseUrl).host?.lowercase() }.getOrNull().orEmpty()
+    }
 
     var hudVisible by remember { mutableStateOf(false) }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
@@ -194,16 +215,18 @@ fun TvPlayerScreen(
     val snifferHolder = remember { SnifferWebViewHolder() }
     val triedServerIndices = remember { mutableSetOf<Int>() }
 
-    var isResolving by remember(streamUrl, retryCounter) { mutableStateOf(true) }
-    var resolveStatus by remember(streamUrl, retryCounter) {
-        val srvName = servers.getOrNull(selectedServerIndex)?.name ?: "Server LK21"
-        mutableStateOf("Menghubungkan $srvName…")
-    }
+    val initialIsDirect = remember(streamUrl) { Lk21StreamExtractor.isDirectMediaUrl(streamUrl) }
+    var isPageLoading by remember(streamUrl, retryCounter) { mutableStateOf(!initialIsDirect) }
+    var isVerifyingCloudflare by remember(streamUrl, retryCounter) { mutableStateOf(false) }
+    var lastCloudflareTapMs by remember(streamUrl, retryCounter) { mutableLongStateOf(0L) }
+    var pageFinishedOnce by remember(streamUrl, retryCounter) { mutableStateOf(false) }
+    var hasAutoPlayed by remember(streamUrl, retryCounter) { mutableStateOf(false) }
+    var hasVideoOrIframeInPage by remember(streamUrl, retryCounter) { mutableStateOf(false) }
+    var fellBackFromMedia3 by remember(streamUrl, retryCounter) { mutableStateOf(false) }
     var resolvedStream by remember(streamUrl, retryCounter) {
         mutableStateOf<ResolvedVideoStream?>(null)
     }
-    var isolatedBlobVideoActive by remember(streamUrl, retryCounter) { mutableStateOf(false) }
-    var hasSeenBlobVideo by remember(streamUrl, retryCounter) { mutableStateOf(false) }
+    var isolatedBlobVideoActive by remember(streamUrl, retryCounter) { mutableStateOf(!initialIsDirect) }
     var customFullscreenView by remember { mutableStateOf<View?>(null) }
     var customFullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var playerError by remember(streamUrl, retryCounter) { mutableStateOf<String?>(null) }
@@ -215,10 +238,6 @@ fun TvPlayerScreen(
     var resizeOption by remember { mutableStateOf(TvResizeOption.FIT) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var subtitlesEnabled by remember { mutableStateOf(true) }
-
-    var skipAdDismissed by remember(streamUrl, retryCounter) { mutableStateOf(false) }
-    var webViewAdDetected by remember(streamUrl, retryCounter) { mutableStateOf(false) }
-    var skipBannerMessage by remember(streamUrl, retryCounter) { mutableStateOf<String?>(null) }
 
     val discoveredSubs = remember(streamUrl, retryCounter) { mutableStateListOf<SubtitleTrack>() }
     val followedIframes = remember(streamUrl, retryCounter) { mutableSetOf<String>() }
@@ -233,13 +252,11 @@ fun TvPlayerScreen(
     val errorFocusRequester = remember { FocusRequester() }
     val playerContainerFocus = remember { FocusRequester() }
 
-    // Keep screen awake + landscape cinema fullscreen + system bars hidden
+    // Keep screen awake + system bars hidden for immersive playback in any device orientation
     DisposableEffect(context, view) {
         val activity = context.findActivity()
         val window = activity?.window
-        val previousOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, view)
@@ -248,12 +265,7 @@ fun TvPlayerScreen(
         }
 
         onDispose {
-            if (window != null) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-            if (previousOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
-                activity?.requestedOrientation = previousOrientation
-            }
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -301,11 +313,22 @@ fun TvPlayerScreen(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
+                val failedStreamUrl = resolvedStream?.url
+                if (!failedStreamUrl.isNullOrBlank()) {
+                    blockedAdStreamUrls.add(failedStreamUrl)
+                }
+                if (failedStreamUrl != null && failedStreamUrl != currentStreamUrlState && !fellBackFromMedia3) {
+                    fellBackFromMedia3 = true
+                    resolvedStream = null
+                    isolatedBlobVideoActive = true
+                    isPageLoading = false
+                    return
+                }
                 val nextIdx = currentServersState.indices.firstOrNull { !triedServerIndices.contains(it) }
                 if (nextIdx != null) {
                     onSwitchServer(nextIdx)
                 } else {
-                    playerError = "Aliran server tidak dapat diputar (${error.errorCodeName}). Pilih server LK21 lain."
+                    playerError = "Aliran server tidak dapat diputar (${error.errorCodeName}). Pilih server sumber lainnya."
                     hudVisible = true
                 }
             }
@@ -315,6 +338,26 @@ fun TvPlayerScreen(
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    runCatching { snifferHolder.instance?.onPause() }
+                    runCatching { exoPlayer.pause() }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (resolvedStream == null) {
+                        runCatching { snifferHolder.instance?.onResume() }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(exoPlayer, resolvedStream) {
@@ -331,7 +374,7 @@ fun TvPlayerScreen(
     LaunchedEffect(resolvedStream) {
         val stream = resolvedStream ?: return@LaunchedEffect
         isolatedBlobVideoActive = false
-        isResolving = false
+        isPageLoading = false
         playerError = null
         isBuffering = true
 
@@ -380,115 +423,166 @@ fun TvPlayerScreen(
             .build()
     }
 
-    LaunchedEffect(skipBannerMessage) {
-        if (skipBannerMessage != null) {
-            delay(2_500L)
-            skipBannerMessage = null
-        }
-    }
-
+    // Silently skip any detected WebView player ad without cluttering the screen with floating actions
     LaunchedEffect(isolatedBlobVideoActive, streamUrl, retryCounter) {
         while (isolatedBlobVideoActive) {
             delay(2_000L)
             val wv = snifferHolder.instance ?: continue
             runCatching {
                 wv.evaluateJavascript(Lk21Scripts.inspectVideoAdStateJs) { raw ->
-                    val cleaned = raw?.trim().orEmpty()
-                    val hasAdNow = cleaned.contains("\"hasAd\":true")
-                    if (hasAdNow && !webViewAdDetected) {
-                        webViewAdDetected = true
-                        skipAdDismissed = false
-                    } else if (!hasAdNow && webViewAdDetected) {
-                        webViewAdDetected = false
+                    val normalized = raw?.replace("\\\"", "\"")
+                    if (normalized?.contains("\"hasAd\":true") == true) {
+                        runCatching { wv.evaluateJavascript(Lk21Scripts.skipVideoAdJs, null) }
                     }
                 }
             }
         }
     }
 
-    val isPlaybackActive = (resolvedStream != null || isolatedBlobVideoActive) && !isResolving && playerError == null
+    val isPlaybackActive = (resolvedStream != null || isolatedBlobVideoActive) && playerError == null
     val isShortPreRollClip = resolvedStream != null && durationMs in 3_000L..90_000L
-    val isOpeningWindow = (resolvedStream != null && currentPosMs < 90_000L) || isolatedBlobVideoActive
-    val showFloatingSkipAd = isPlaybackActive && !hudVisible && !skipAdDismissed &&
-        (webViewAdDetected || isShortPreRollClip || isOpeningWindow)
 
     fun performSkipAd() {
-        skipAdDismissed = true
         if (isolatedBlobVideoActive) {
             runCatching { snifferHolder.instance?.evaluateJavascript(Lk21Scripts.skipVideoAdJs, null) }
-            webViewAdDetected = false
-            skipBannerMessage = "Iklan video dilewati"
         } else if (resolvedStream != null) {
             val activeUrl = resolvedStream?.url
             if (isShortPreRollClip && activeUrl != null) {
                 blockedAdStreamUrls.add(activeUrl)
                 val nextIdx = currentServersState.indices.firstOrNull { !triedServerIndices.contains(it) }
                 if (nextIdx != null) {
-                    skipBannerMessage = "Melewati video iklan, membuka server utama…"
                     onSwitchServer(nextIdx)
                 } else {
                     resolvedStream = null
                     snifferHolder.lastRequestKey = ""
                     retryCounter++
-                    skipBannerMessage = "Melewati video iklan…"
                 }
             } else {
                 val maxDur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
                 exoPlayer.seekTo((exoPlayer.currentPosition + 20_000L).coerceAtMost(maxDur))
-                skipBannerMessage = "Iklan dilewati (+20 detik)"
             }
         }
     }
 
-    fun handleExtractedJson(wv: WebView, raw: String?) {
-        if (resolvedStream != null) return
-        val extracted = Lk21StreamExtractor.parseExtractedJson(raw)
+    fun tryPromoteDirectStream(
+        candidateUrl: String?,
+        referer: String,
+        forcedMimeAndLabel: Pair<String?, String>? = null
+    ): Boolean {
+        if (resolvedStream != null || fellBackFromMedia3 || candidateUrl.isNullOrBlank()) return false
+        val cleanUrl = candidateUrl.trim()
+        if (blockedAdStreamUrls.contains(cleanUrl)) return false
+        if (forcedMimeAndLabel == null && !Lk21StreamExtractor.isDirectMediaUrl(cleanUrl)) return false
+        if (Lk21AdBlocker.isSpamOrAdContent(null, cleanUrl)) return false
 
-        if (extracted.hasBlobVideo) {
-            hasSeenBlobVideo = true
-        }
-
-        extracted.subtitles.forEach { sub ->
-            if (discoveredSubs.none { it.url == sub.url }) {
-                discoveredSubs.add(sub)
+        runCatching {
+            snifferHolder.instance?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                onPause()
             }
         }
+        resolvedStream = Lk21StreamExtractor.buildResolvedStream(
+            streamUrl = cleanUrl,
+            refererUrl = referer,
+            userAgent = userAgent,
+            subtitles = discoveredSubs.toList(),
+            forcedMimeAndLabel = forcedMimeAndLabel
+        )
+        isolatedBlobVideoActive = false
+        isPageLoading = false
+        hasVideoOrIframeInPage = true
+        return true
+    }
 
-        if (extracted.servers.isNotEmpty()) {
-            onServersDiscovered(extracted.servers)
-        }
-
-        val firstStream = extracted.streams.firstOrNull { !blockedAdStreamUrls.contains(it) }
-        if (firstStream != null) {
-            val ref = snifferHolder.activePageUrl.ifBlank { wv.url ?: streamUrl }
-            resolvedStream = Lk21StreamExtractor.buildResolvedStream(
-                streamUrl = firstStream,
-                refererUrl = ref,
-                userAgent = userAgent,
-                subtitles = discoveredSubs.toList()
-            )
-            runCatching { wv.stopLoading() }
-            return
-        }
-
-        val candidateNext = extracted.iframes.firstOrNull { !followedIframes.contains(it) }
-            ?: extracted.servers.map { it.url }
-                .firstOrNull { url ->
-                    url != streamUrl &&
-                        url != detailPageUrl &&
-                        !followedIframes.contains(url)
+    fun collectServersAndTriggerAutoPlay(wv: WebView) {
+        if (resolvedStream != null) return
+        val expectedKey = snifferHolder.lastRequestKey
+        runCatching {
+            wv.evaluateJavascript(Lk21Scripts.checkCloudflareJs) { cfRaw ->
+                if (snifferHolder.lastRequestKey != expectedKey) return@evaluateJavascript
+                val cleanCf = runCatching {
+                    val trimmed = cfRaw?.trim().orEmpty()
+                    if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                        org.json.JSONObject("{\"v\":$trimmed}").getString("v")
+                    } else trimmed
+                }.getOrNull()
+                val cfObj = cleanCf?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+                if (cfObj?.optBoolean("isCloudflare", false) == true) {
+                    isVerifyingCloudflare = true
+                    isPageLoading = true
+                    lastCloudflareTapMs = Lk21WebScraperEngine.tryAutoVerifyCloudflareStep(
+                        wv = wv,
+                        cfCheck = cfObj,
+                        lastTapElapsedMs = lastCloudflareTapMs
+                    )
+                    return@evaluateJavascript
+                }
+                if (isVerifyingCloudflare) {
+                    isVerifyingCloudflare = false
+                    runCatching { CookieManager.getInstance().flush() }
                 }
 
-        if (candidateNext != null && followedIframes.size < 3) {
-            followedIframes.add(candidateNext)
-            resolveStatus = "Membuka sumber pemutar LK21…"
-            val ref = snifferHolder.activePageUrl.ifBlank { wv.url ?: detailPageUrl }
-            snifferHolder.activePageUrl = candidateNext
-            runCatching { wv.loadUrl(candidateNext, mapOf("Referer" to ref)) }
+                runCatching {
+                    wv.evaluateJavascript(Lk21Scripts.autoPlaySourceVideoJs) { raw ->
+                        if (snifferHolder.lastRequestKey != expectedKey) return@evaluateJavascript
+                        val (playingNow, hasVid) = Lk21StreamExtractor.parseAutoPlayState(raw)
+                        if (playingNow) {
+                            hasAutoPlayed = true
+                            hasVideoOrIframeInPage = true
+                            isPageLoading = false
+                        } else if (hasVid) {
+                            hasVideoOrIframeInPage = true
+                            if (pageFinishedOnce) {
+                                isPageLoading = false
+                            }
+                        }
+                    }
+                }
+                runCatching {
+                    wv.evaluateJavascript(Lk21Scripts.extractDirectStreamJs) { raw ->
+                        if (snifferHolder.lastRequestKey != expectedKey) return@evaluateJavascript
+                        val extracted = Lk21StreamExtractor.parseExtractedJson(raw)
+                        extracted.subtitles.forEach { sub ->
+                            if (discoveredSubs.none { it.url == sub.url }) {
+                                discoveredSubs.add(sub)
+                            }
+                        }
+                        if (extracted.servers.isNotEmpty()) {
+                            onServersDiscovered(extracted.servers)
+                        }
+                        if (extracted.hasBlobVideo || extracted.iframes.isNotEmpty()) {
+                            hasVideoOrIframeInPage = true
+                        }
+
+                        val activePage = snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
+                        val directCandidate = extracted.streams.firstOrNull { !blockedAdStreamUrls.contains(it) }
+                        if (directCandidate != null && tryPromoteDirectStream(directCandidate, activePage)) {
+                            return@evaluateJavascript
+                        }
+
+                        // Advance automatically from the LK21 movie article page straight to its embed player
+                        val activeNorm = normalizeUrlKey(activePage)
+                        val detailNorm = normalizeUrlKey(detailPageUrl)
+                        if (activeNorm == detailNorm && followedIframes.size < 2) {
+                            val candidateEmbed = extracted.iframes.firstOrNull { !followedIframes.contains(it) }
+                                ?: extracted.servers.map { it.url }.firstOrNull { url ->
+                                    val uNorm = normalizeUrlKey(url)
+                                    uNorm != detailNorm && url != streamUrl && !followedIframes.contains(url)
+                                }
+                            if (candidateEmbed != null) {
+                                followedIframes.add(candidateEmbed)
+                                snifferHolder.activePageUrl = candidateEmbed
+                                runCatching { wv.loadUrl(candidateEmbed, mapOf("Referer" to detailPageUrl)) }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    // Fast OkHttp pre-extraction + accelerated WebView extraction from LK21 servers
+    // Direct playback on LK21 source server with silent Media3 upgrade & automatic playback trigger
     LaunchedEffect(streamUrl, retryCounter, snifferWebView) {
         triedServerIndices.add(selectedServerIndex)
 
@@ -499,39 +593,53 @@ fun TvPlayerScreen(
                 userAgent = userAgent,
                 subtitles = discoveredSubs.toList()
             )
-            isResolving = false
+            isolatedBlobVideoActive = false
+            isPageLoading = false
             return@LaunchedEffect
         }
 
-        isResolving = true
         playerError = null
-        val activeSrvName = servers.getOrNull(selectedServerIndex)?.name ?: "Server LK21"
-        resolveStatus = "Mengekstrak aliran video dari $activeSrvName…"
+        isolatedBlobVideoActive = true
 
-        // 1) Fast parallel-friendly OkHttp pre-flight before waiting for full WebView DOM/JS
         val initialRef = if (streamUrl == detailPageUrl) baseUrl else detailPageUrl
-        val fastResult = Lk21StreamExtractor.fastExtractViaOkHttp(
-            client = okHttpClient,
-            startUrl = streamUrl,
-            refererUrl = initialRef,
-            userAgent = userAgent,
-            blockedUrls = blockedAdStreamUrls
-        )
-        fastResult.subtitles.forEach { sub ->
-            if (discoveredSubs.none { it.url == sub.url }) discoveredSubs.add(sub)
-        }
-        if (fastResult.discoveredServers.isNotEmpty()) {
-            onServersDiscovered(fastResult.discoveredServers)
-        }
-        if (fastResult.resolvedStream != null) {
-            resolvedStream = fastResult.resolvedStream
-            isResolving = false
-            return@LaunchedEffect
+        var targetLoadUrl = streamUrl
+        var targetRef = initialRef
+
+        // Automatically discover mirror servers available for this movie (either from detail page or embed wrapper)
+        if (streamUrl == detailPageUrl || currentServersState.size <= 1) {
+            isPageLoading = true
+            val fastResult = withTimeoutOrNull(3_000L) {
+                Lk21StreamExtractor.fastExtractViaOkHttp(
+                    client = okHttpClient,
+                    startUrl = streamUrl,
+                    refererUrl = initialRef,
+                    userAgent = userAgent,
+                    blockedUrls = blockedAdStreamUrls
+                )
+            }
+            if (fastResult != null) {
+                fastResult.subtitles.forEach { sub ->
+                    if (discoveredSubs.none { it.url == sub.url }) discoveredSubs.add(sub)
+                }
+                if (fastResult.discoveredServers.isNotEmpty()) {
+                    onServersDiscovered(fastResult.discoveredServers)
+                }
+                if (fastResult.resolvedStream != null) {
+                    resolvedStream = fastResult.resolvedStream
+                    isolatedBlobVideoActive = false
+                    isPageLoading = false
+                    return@LaunchedEffect
+                }
+                if (streamUrl == detailPageUrl) {
+                    targetLoadUrl = fastResult.nextEmbedUrl
+                        ?: fastResult.discoveredServers.firstOrNull { it.url != detailPageUrl }?.url
+                        ?: streamUrl
+                    targetRef = fastResult.finalRefererUrl ?: initialRef
+                }
+            }
         }
 
         val wv = snifferWebView ?: return@LaunchedEffect
-        val targetLoadUrl = fastResult.nextEmbedUrl ?: streamUrl
-        val targetRef = fastResult.finalRefererUrl ?: initialRef
         val reqKey = "$streamUrl#$retryCounter"
         if (snifferHolder.lastRequestKey != reqKey) {
             snifferHolder.lastRequestKey = reqKey
@@ -546,52 +654,45 @@ fun TvPlayerScreen(
             }
         }
 
-        var blobSeenTicks = 0
-        for (step in 1..16) {
-            if (resolvedStream != null || isolatedBlobVideoActive || playerError != null) break
-            delay(350L)
-            if (resolvedStream != null || isolatedBlobVideoActive || playerError != null) break
+        var dispatchedCenterTap = false
+        var step = 1
+        var maxSteps = 14
+        while (step <= maxSteps) {
+            if (resolvedStream != null || hasAutoPlayed || playerError != null) break
+            delay(500L)
+            if (resolvedStream != null || hasAutoPlayed || playerError != null) break
 
-            // Simulate an earlier isTrusted center tap for embed players that hold back streams until tapped
-            if (step == 2 || step == 6) {
-                if (wv.width > 20 && wv.height > 20) {
-                    runCatching {
-                        dispatchTouchClickToWebView(wv, wv.width / 2f, wv.height / 2f)
+            if (isVerifyingCloudflare && maxSteps < 28) {
+                maxSteps = 28
+            }
+            if (pageFinishedOnce || step >= 3) {
+                collectServersAndTriggerAutoPlay(wv)
+                if (pageFinishedOnce && step >= 4 && !isVerifyingCloudflare) {
+                    isPageLoading = false
+                }
+                if (!dispatchedCenterTap && !hasAutoPlayed && !isVerifyingCloudflare &&
+                    ((pageFinishedOnce && step >= 4) || step >= 7)
+                ) {
+                    if (wv.width > 20 && wv.height > 20) {
+                        dispatchedCenterTap = true
+                        runCatching {
+                            dispatchTouchClickToWebView(wv, wv.width / 2f, wv.height / 2f)
+                        }
                     }
                 }
             }
-
-            wv.evaluateJavascript(Lk21Scripts.extractDirectStreamJs) { raw ->
-                handleExtractedJson(wv, raw)
-            }
-
-            if (hasSeenBlobVideo && resolvedStream == null) {
-                blobSeenTicks++
-                if (blobSeenTicks >= 3) {
-                    isolatedBlobVideoActive = true
-                    isResolving = false
-                    runCatching { wv.evaluateJavascript(Lk21Scripts.enterFullscreenPlayerJs, null) }
-                    break
-                }
-            }
+            step++
         }
+        isPageLoading = false
+        isVerifyingCloudflare = false
 
-        if (resolvedStream == null && !isolatedBlobVideoActive && playerError == null) {
-            if (hasSeenBlobVideo) {
-                isolatedBlobVideoActive = true
-                isResolving = false
-                runCatching { wv.evaluateJavascript(Lk21Scripts.enterFullscreenPlayerJs, null) }
+        if (resolvedStream == null && !hasAutoPlayed && !hasVideoOrIframeInPage && playerError == null) {
+            val nextIdx = currentServersState.indices.firstOrNull { !triedServerIndices.contains(it) }
+            if (nextIdx != null) {
+                onSwitchServer(nextIdx)
             } else {
-                val latestServers = currentServersState
-                val nextUntriedIdx = latestServers.indices.firstOrNull { !triedServerIndices.contains(it) }
-                if (nextUntriedIdx != null) {
-                    resolveStatus = "Beralih ke ${latestServers[nextUntriedIdx].name}…"
-                    onSwitchServer(nextUntriedIdx)
-                } else {
-                    isResolving = false
-                    playerError = "Aliran video dari server ini belum tersedia. Pilih server LK21 lainnya atau muat ulang."
-                    hudVisible = true
-                }
+                playerError = "Pemutar video tidak merespons dari server ini. Muat ulang atau pilih server sumber lainnya."
+                hudVisible = true
             }
         }
     }
@@ -601,6 +702,8 @@ fun TvPlayerScreen(
             runCatching {
                 snifferHolder.instance?.apply {
                     stopLoading()
+                    loadUrl("about:blank")
+                    onPause()
                     webChromeClient = null
                     webViewClient = WebViewClient()
                     (parent as? ViewGroup)?.removeView(this)
@@ -625,7 +728,7 @@ fun TvPlayerScreen(
         }
     }
 
-    LaunchedEffect(hudVisible, playerError, isResolving) {
+    LaunchedEffect(hudVisible, playerError, isPageLoading) {
         when {
             playerError != null -> runCatching { errorFocusRequester.requestFocus() }
             hudVisible -> runCatching { hudFocusRequester.requestFocus() }
@@ -633,19 +736,30 @@ fun TvPlayerScreen(
         }
     }
 
-    LaunchedEffect(hudVisible, hudInteractionTick, isPlaying, playerError, isResolving) {
-        if (hudVisible && isPlaying && playerError == null && !isResolving) {
+    LaunchedEffect(hudVisible, hudInteractionTick, isPlaying, playerError, isPageLoading) {
+        if (hudVisible && isPlaying && playerError == null && (!isPageLoading || isolatedBlobVideoActive)) {
             delay(4_500L)
             hudVisible = false
         }
     }
 
-    Box(
+    @kotlin.OptIn(ExperimentalLayoutApi::class)
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(androidx.compose.ui.graphics.Color.Black)
             .focusRequester(playerContainerFocus)
             .focusable()
+            .pointerInput(isPlaybackActive, hudVisible, isolatedBlobVideoActive) {
+                detectTapGestures(
+                    onTap = {
+                        if (isPlaybackActive && !isolatedBlobVideoActive) {
+                            hudVisible = !hudVisible
+                            if (hudVisible) hudInteractionTick++
+                        }
+                    }
+                )
+            }
             .onPreviewKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
 
@@ -716,12 +830,8 @@ fun TvPlayerScreen(
                                     true
                                 }
                                 isRemoteConfirmKey(ev.key) -> {
-                                    if (showFloatingSkipAd) {
-                                        performSkipAd()
-                                    } else {
-                                        hudVisible = true
-                                        hudInteractionTick++
-                                    }
+                                    hudVisible = true
+                                    hudInteractionTick++
                                     true
                                 }
                                 else -> false
@@ -734,7 +844,9 @@ fun TvPlayerScreen(
                 }
             }
     ) {
-        // Full-viewport sniffer WebView (only kept mounted while extracting or playing encrypted blob/MSE; released as soon as native ExoPlayer starts)
+        val isCompact = maxWidth < 640.dp
+        val isShortHeight = maxHeight < 480.dp
+        // Full-viewport LK21 source server player WebView (native ExoPlayer used only when direct media URL is opened)
         if (resolvedStream == null) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -742,6 +854,7 @@ fun TvPlayerScreen(
                     runCatching {
                         WebView(ctx).apply {
                             setBackgroundColor(Color.BLACK)
+                            setLayerType(View.LAYER_TYPE_NONE, null)
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -757,6 +870,7 @@ fun TvPlayerScreen(
                             loadWithOverviewMode = true
                             userAgentString = userAgent
                             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            javaScriptCanOpenWindowsAutomatically = false
                             setSupportMultipleWindows(false)
                         }
                         val wv = this
@@ -779,9 +893,30 @@ fun TvPlayerScreen(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
-                                val target = request?.url?.toString()
-                                if (adBlockEnabled && Lk21AdBlocker.isAdRequest(target)) {
+                                val target = request?.url?.toString() ?: return true
+                                if (!target.startsWith("http://") && !target.startsWith("https://")) {
                                     return true
+                                }
+                                if (Lk21AdBlocker.isSpamOrAdContent(null, target)) {
+                                    return true
+                                }
+                                if (Lk21StreamExtractor.isDirectMediaUrl(target) && !blockedAdStreamUrls.contains(target)) {
+                                    val expectedKey = snifferHolder.lastRequestKey
+                                    val ref = request.requestHeaders["Referer"]
+                                        ?: request.requestHeaders["referer"]
+                                        ?: snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
+                                    view?.post {
+                                        if (snifferHolder.lastRequestKey == expectedKey) {
+                                            tryPromoteDirectStream(target, ref)
+                                        }
+                                    }
+                                    return true
+                                }
+                                if (adBlockEnabled && request.isForMainFrame) {
+                                    val activePage = snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
+                                    if (!Lk21AdBlocker.isAllowedInPlayerNavigation(target, activePage, baseUrl)) {
+                                        return true
+                                    }
                                 }
                                 return false
                             }
@@ -791,15 +926,15 @@ fun TvPlayerScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val reqUrl = request?.url?.toString()
-                                val lower = reqUrl?.lowercase().orEmpty()
-                                val isFontAsset = lower.contains(".woff") || lower.contains(".ttf") ||
-                                    lower.contains(".otf") || lower.contains(".eot")
-                                if (isFontAsset || (adBlockEnabled && Lk21AdBlocker.isAdRequest(reqUrl))) {
+                                val expectedKey = snifferHolder.lastRequestKey
+                                if (adBlockEnabled && Lk21AdBlocker.isAdRequest(reqUrl)) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
                                 if (reqUrl != null && Lk21StreamExtractor.isSubtitleUrl(reqUrl)) {
                                     view?.post {
-                                        if (discoveredSubs.none { it.url == reqUrl }) {
+                                        if (snifferHolder.lastRequestKey == expectedKey &&
+                                            discoveredSubs.none { it.url == reqUrl }
+                                        ) {
                                             discoveredSubs.add(
                                                 SubtitleTrack(
                                                     url = reqUrl,
@@ -809,76 +944,36 @@ fun TvPlayerScreen(
                                             )
                                         }
                                     }
-                                } else if (reqUrl != null &&
-                                    !blockedAdStreamUrls.contains(reqUrl) &&
-                                    Lk21StreamExtractor.isDirectMediaUrl(reqUrl) &&
-                                    resolvedStream == null
-                                ) {
-                                    val ref = request.requestHeaders?.get("Referer")
-                                        ?.takeIf { it.startsWith("http") }
+                                }
+                                if (reqUrl != null && resolvedStream == null && !fellBackFromMedia3 && !blockedAdStreamUrls.contains(reqUrl)) {
+                                    val reqReferer = request.requestHeaders?.get("Referer")
+                                        ?: request.requestHeaders?.get("referer")
                                         ?: snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
-                                    view?.post {
-                                        if (resolvedStream == null) {
-                                            resolvedStream = Lk21StreamExtractor.buildResolvedStream(
-                                                streamUrl = reqUrl,
-                                                refererUrl = ref,
-                                                userAgent = userAgent,
-                                                subtitles = discoveredSubs.toList()
-                                            )
-                                            runCatching { view.stopLoading() }
+                                    if (Lk21StreamExtractor.isDirectMediaUrl(reqUrl) && !Lk21AdBlocker.isSpamOrAdContent(null, reqUrl)) {
+                                        view?.post {
+                                            if (snifferHolder.lastRequestKey == expectedKey) {
+                                                tryPromoteDirectStream(reqUrl, reqReferer)
+                                            }
                                         }
-                                    }
-                                } else if (reqUrl != null &&
-                                    !blockedAdStreamUrls.contains(reqUrl) &&
-                                    resolvedStream == null &&
-                                    probedUrls.size < 18 &&
-                                    Lk21StreamExtractor.shouldProbeContentType(
-                                        reqUrl,
-                                        runCatching { Uri.parse(snifferHolder.activePageUrl).host }.getOrNull()
-                                    ) &&
-                                    probedUrls.add(reqUrl)
-                                ) {
-                                    val ref = request.requestHeaders?.get("Referer")
-                                        ?.takeIf { it.startsWith("http") }
-                                        ?: snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
-                                    val probeHeaders = Lk21StreamExtractor.buildHeadersForStream(reqUrl, ref, userAgent)
-                                    coroutineScope.launch {
-                                        val probed = Lk21StreamExtractor.probeMediaContentType(okHttpClient, reqUrl, probeHeaders)
-                                        if (probed != null && resolvedStream == null) {
-                                            resolvedStream = Lk21StreamExtractor.buildResolvedStream(
-                                                streamUrl = reqUrl,
-                                                refererUrl = ref,
-                                                userAgent = userAgent,
-                                                subtitles = discoveredSubs.toList(),
-                                                forcedMimeAndLabel = probed
-                                            )
-                                            runCatching { view?.stopLoading() }
+                                    } else {
+                                        val activeHost = runCatching {
+                                            java.net.URI(snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }).host
+                                        }.getOrNull()
+                                        if (Lk21StreamExtractor.shouldProbeContentType(reqUrl, activeHost, baseHost) &&
+                                            probedUrls.size < 8 &&
+                                            probedUrls.add(reqUrl)
+                                        ) {
+                                            coroutineScope.launch {
+                                                val hdrs = Lk21StreamExtractor.buildHeadersForStream(reqUrl, reqReferer, userAgent)
+                                                val probed = Lk21StreamExtractor.probeMediaContentType(okHttpClient, reqUrl, hdrs)
+                                                if (probed != null && snifferHolder.lastRequestKey == expectedKey) {
+                                                    tryPromoteDirectStream(reqUrl, reqReferer, probed)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 return super.shouldInterceptRequest(view, request)
-                            }
-
-                            override fun onLoadResource(view: WebView?, url: String?) {
-                                super.onLoadResource(view, url)
-                                if (url != null &&
-                                    !blockedAdStreamUrls.contains(url) &&
-                                    Lk21StreamExtractor.isDirectMediaUrl(url) &&
-                                    resolvedStream == null
-                                ) {
-                                    val ref = snifferHolder.activePageUrl.ifBlank { currentStreamUrlState }
-                                    view?.post {
-                                        if (resolvedStream == null) {
-                                            resolvedStream = Lk21StreamExtractor.buildResolvedStream(
-                                                streamUrl = url,
-                                                refererUrl = ref,
-                                                userAgent = userAgent,
-                                                subtitles = discoveredSubs.toList()
-                                            )
-                                            runCatching { view.stopLoading() }
-                                        }
-                                    }
-                                }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
@@ -886,16 +981,13 @@ fun TvPlayerScreen(
                                 if (!url.isNullOrBlank() && url.startsWith("http")) {
                                     snifferHolder.activePageUrl = url
                                 }
+                                pageFinishedOnce = true
                                 runCatching { view?.evaluateJavascript(Lk21Scripts.streamHookJs, null) }
-                                if (resolvedStream == null && !isolatedBlobVideoActive && view != null) {
-                                    runCatching {
-                                        view.evaluateJavascript(Lk21Scripts.extractDirectStreamJs) { raw ->
-                                            handleExtractedJson(view, raw)
-                                        }
-                                    }
+                                if (adBlockEnabled) {
+                                    runCatching { view?.evaluateJavascript(Lk21Scripts.removeSpamAdsDomJs, null) }
                                 }
-                                if (isolatedBlobVideoActive) {
-                                    runCatching { view?.evaluateJavascript(Lk21Scripts.enterFullscreenPlayerJs, null) }
+                                if (view != null && resolvedStream == null) {
+                                    collectServersAndTriggerAutoPlay(view)
                                 }
                             }
 
@@ -905,17 +997,18 @@ fun TvPlayerScreen(
                                 error: WebResourceError?
                             ) {
                                 super.onReceivedError(view, request, error)
+                                val errUrlKey = normalizeUrlKey(request?.url?.toString())
+                                val activeKey = normalizeUrlKey(snifferHolder.activePageUrl.ifBlank { currentStreamUrlState })
                                 if (request?.isForMainFrame == true &&
-                                    request.url?.toString() == currentStreamUrlState &&
-                                    resolvedStream == null &&
-                                    !isolatedBlobVideoActive
+                                    (errUrlKey == activeKey || activeKey.isBlank()) &&
+                                    resolvedStream == null
                                 ) {
                                     val latestServers = currentServersState
                                     val nextIdx = latestServers.indices.firstOrNull { !triedServerIndices.contains(it) }
                                     if (nextIdx != null) {
                                         onSwitchServer(nextIdx)
                                     } else {
-                                        isResolving = false
+                                        isPageLoading = false
                                         playerError = "Gagal menghubungi server LK21 (${error?.description ?: "jaringan"})."
                                     }
                                 }
@@ -933,16 +1026,15 @@ fun TvPlayerScreen(
                                 }.getOrNull()
                                 val isActiveFrame = errHost.isNullOrBlank() || activeHost.isNullOrBlank() ||
                                     errHost == activeHost || errHost.endsWith(".$activeHost")
-                                if (isActiveFrame && resolvedStream == null && !isolatedBlobVideoActive) {
+                                if (isActiveFrame && resolvedStream == null && !pageFinishedOnce) {
                                     view?.post {
                                         val latestServers = currentServersState
                                         val nextIdx = latestServers.indices.firstOrNull { !triedServerIndices.contains(it) }
                                         if (nextIdx != null) {
-                                            resolveStatus = "Sertifikat server tidak valid, mencoba ${latestServers[nextIdx].name}…"
                                             onSwitchServer(nextIdx)
                                         } else {
-                                            isResolving = false
-                                            playerError = "Sertifikat SSL server tidak valid. Pilih server LK21 lainnya atau periksa waktu perangkat."
+                                            isPageLoading = false
+                                            playerError = "Sertifikat SSL server tidak valid. Pilih server lainnya atau periksa waktu perangkat."
                                             hudVisible = true
                                         }
                                     }
@@ -984,6 +1076,8 @@ fun TvPlayerScreen(
                     runCatching {
                         (view as? WebView)?.apply {
                             stopLoading()
+                            loadUrl("about:blank")
+                            onPause()
                             webChromeClient = null
                             webViewClient = WebViewClient()
                             (parent as? ViewGroup)?.removeView(this)
@@ -1019,15 +1113,6 @@ fun TvPlayerScreen(
             )
         }
 
-        // Opaque black curtain during extraction so WebView frames never flash while alpha=0f
-        if (resolvedStream == null && !isolatedBlobVideoActive) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(androidx.compose.ui.graphics.Color.Black)
-            )
-        }
-
         // Native Media3 Fullscreen PlayerView (TextureView surface avoids HWC/rendernode failures inside Compose)
         if (resolvedStream != null) {
             AndroidView(
@@ -1052,103 +1137,73 @@ fun TvPlayerScreen(
             )
         }
 
-        // Native Cinema Extracting / Buffering Overlay
-        if (isResolving || (isBuffering && resolvedStream != null && playerError == null)) {
+        // Non-blocking loading/buffering pill while server opens or Media3 buffers
+        val activeSrvLabel = servers.getOrNull(selectedServerIndex)?.name
+            ?: baseHost.ifBlank { "Server Sumber" }
+        if ((isPageLoading || (isBuffering && resolvedStream != null)) && playerError == null) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(24.dp)
-                    .widthIn(max = 680.dp),
-                shape = RoundedCornerShape(22.dp),
-                color = CinemaSurface.copy(alpha = 0.94f),
+                    .padding(if (isCompact) 16.dp else 24.dp)
+                    .widthIn(max = 460.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = CinemaSurface.copy(alpha = 0.88f),
                 border = BorderStroke(1.dp, CinemaCardBorder)
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Row(
+                    modifier = Modifier.padding(
+                        horizontal = if (isCompact) 18.dp else 24.dp,
+                        vertical = if (isCompact) 14.dp else 18.dp
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            color = CinemaCrimson,
-                            modifier = Modifier.size(28.dp),
-                            strokeWidth = 3.dp
+                    CircularProgressIndicator(
+                        color = CinemaCrimson,
+                        modifier = Modifier.size(26.dp),
+                        strokeWidth = 3.dp
+                    )
+                    Column(modifier = Modifier.weight(1f, fill = false)) {
+                        Text(
+                            text = title,
+                            style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Column {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleLarge,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (isResolving) resolveStatus else "Memuat buffer video (${resolvedStream?.formatLabel ?: "HD"})…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextSecondary
-                            )
-                        }
-                    }
-                    if (isResolving) {
-                        LinearProgressIndicator(
-                            color = CinemaCrimson,
-                            trackColor = CinemaSurfaceElevated,
-                            modifier = Modifier.fillMaxWidth()
+                        Text(
+                            text = when {
+                                resolvedStream != null -> "Memutar $activeSrvLabel…"
+                                isVerifyingCloudflare -> "Memverifikasi Cloudflare otomatis…"
+                                else -> "Memuat $activeSrvLabel…"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        if (servers.size > 1) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(
-                                    items = servers,
-                                    key = { idx, srv -> "load_${idx}_${srv.url}" }
-                                ) { idx, srv ->
-                                    TvActionButton(
-                                        label = srv.name,
-                                        isPrimary = idx == selectedServerIndex,
-                                        onClick = { onSwitchServer(idx) },
-                                        testTag = "player_loading_server_$idx"
-                                    )
-                                }
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvActionButton(
-                                label = stringResource(R.string.action_back),
-                                icon = Icons.AutoMirrored.Filled.ArrowBack,
-                                onClick = onBack,
-                                testTag = "player_loading_back"
-                            )
-                            if (servers.size > 1) {
-                                val nextIdx = (selectedServerIndex + 1) % servers.size
-                                TvActionButton(
-                                    label = "Coba ${servers[nextIdx].name}",
-                                    icon = Icons.Filled.SkipNext,
-                                    onClick = { onSwitchServer(nextIdx) },
-                                    testTag = "player_loading_next_server"
-                                )
-                            }
-                        }
                     }
                 }
             }
         }
 
-        // Native TV Error Card with LK21 Server Choices
+        // Native TV / Mobile Error Card with LK21 Server Choices
         if (playerError != null) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(32.dp)
-                    .widthIn(max = 700.dp),
+                    .safeDrawingPadding()
+                    .padding(if (isCompact) 16.dp else 28.dp)
+                    .widthIn(max = 680.dp),
                 shape = RoundedCornerShape(22.dp),
                 color = CinemaSurfaceElevated,
                 border = BorderStroke(1.dp, CinemaGold.copy(alpha = 0.5f))
             ) {
                 Column(
-                    modifier = Modifier.padding(26.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(if (isCompact) 18.dp else 26.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1158,7 +1213,7 @@ fun TvPlayerScreen(
                             imageVector = Icons.Filled.ErrorOutline,
                             contentDescription = null,
                             tint = CinemaGold,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                         Text(
                             text = "Pemutar Video Native",
@@ -1195,7 +1250,10 @@ fun TvPlayerScreen(
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         if (servers.size > 1) {
                             val nextIdx = (selectedServerIndex + 1) % servers.size
                             TvActionButton(
@@ -1235,78 +1293,9 @@ fun TvPlayerScreen(
             }
         }
 
-        // Floating "Skip Iklan" Overlay Pill on Video (D-pad OK or click/tap)
+        // Translucent On-Demand Cinema HUD (hidden during normal playback; opens only on user tap or remote Menu/D-Pad)
         AnimatedVisibility(
-            visible = showFloatingSkipAd,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 36.dp, bottom = 36.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = CinemaObsidian.copy(alpha = 0.88f),
-                border = BorderStroke(1.5.dp, CinemaGold.copy(alpha = 0.85f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TvActionButton(
-                        label = if (isShortPreRollClip || webViewAdDetected) "Skip Iklan • OK" else "Skip Iklan (+20d)",
-                        icon = Icons.Filled.SkipNext,
-                        isPrimary = true,
-                        onClick = { performSkipAd() },
-                        testTag = "player_skip_ad_floating"
-                    )
-                    TvActionButton(
-                        label = "Tutup",
-                        onClick = { skipAdDismissed = true },
-                        testTag = "player_skip_ad_dismiss"
-                    )
-                }
-            }
-        }
-
-        // Confirmation Banner after skipping ad
-        AnimatedVisibility(
-            visible = skipBannerMessage != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 24.dp, end = 28.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CinemaSurface.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, CinemaEmerald.copy(alpha = 0.7f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.SkipNext,
-                        contentDescription = null,
-                        tint = CinemaEmerald,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = skipBannerMessage.orEmpty(),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = TextPrimary
-                    )
-                }
-            }
-        }
-
-        // Translucent Android TV Cinema HUD
-        AnimatedVisibility(
-            visible = hudVisible && playerError == null && !isResolving,
+            visible = hudVisible && playerError == null && (!isPageLoading || isolatedBlobVideoActive),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -1323,112 +1312,187 @@ fun TvPlayerScreen(
                             )
                         )
                     )
-                    .padding(horizontal = 28.dp, vertical = 20.dp)
+                    .safeDrawingPadding()
+                    .padding(
+                        horizontal = if (isCompact) 14.dp else 28.dp,
+                        vertical = if (isShortHeight || isCompact) 10.dp else 20.dp
+                    )
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    TvActionButton(
-                        label = stringResource(R.string.action_back),
-                        icon = Icons.AutoMirrored.Filled.ArrowBack,
-                        onClick = onBack,
-                        testTag = "player_back_button"
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleLarge,
-                            color = TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TvActionButton(
+                            label = stringResource(R.string.action_back),
+                            icon = Icons.AutoMirrored.Filled.ArrowBack,
+                            onClick = onBack,
+                            testTag = "player_back_button"
                         )
-                        Row(
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = title,
+                                style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = CinemaEmerald.copy(alpha = 0.2f),
+                                    border = BorderStroke(1.dp, CinemaEmerald.copy(alpha = 0.6f))
+                                ) {
+                                    val activeSrvName = servers.getOrNull(selectedServerIndex)?.name ?: "Server LK21"
+                                    val badgeText = if (isolatedBlobVideoActive) {
+                                        if (servers.size > 1) "$activeSrvName • ${servers.size} Server" else activeSrvName
+                                    } else {
+                                        "MEDIA3 • ${resolvedStream?.formatLabel ?: "HD"}"
+                                    }
+                                    Text(
+                                        text = badgeText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = CinemaEmerald,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                                if (!isolatedBlobVideoActive && !isCompact) {
+                                    Text(
+                                        text = resizeOption.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = TextSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                        if (isCompact) {
+                            TvActionButton(
+                                label = "Tutup",
+                                icon = Icons.Filled.Tune,
+                                onClick = { hudVisible = false },
+                                testTag = "player_hide_hud"
+                            )
+                        } else {
+                            if (!isolatedBlobVideoActive) {
+                                TvActionButton(
+                                    label = resizeOption.label,
+                                    icon = Icons.Filled.AspectRatio,
+                                    onClick = {
+                                        hudInteractionTick++
+                                        val entries = TvResizeOption.entries
+                                        resizeOption = entries[(resizeOption.ordinal + 1) % entries.size]
+                                    },
+                                    testTag = "player_aspect_ratio"
+                                )
+                                TvActionButton(
+                                    label = "${playbackSpeed}x",
+                                    icon = Icons.Filled.Speed,
+                                    onClick = {
+                                        hudInteractionTick++
+                                        val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f)
+                                        val next = speeds[(speeds.indexOf(playbackSpeed) + 1) % speeds.size]
+                                        playbackSpeed = next
+                                    },
+                                    testTag = "player_speed"
+                                )
+                                TvActionButton(
+                                    label = if (subtitlesEnabled) "Sub: ON" else "Sub: OFF",
+                                    icon = Icons.Filled.ClosedCaption,
+                                    isPrimary = subtitlesEnabled,
+                                    onClick = {
+                                        hudInteractionTick++
+                                        subtitlesEnabled = !subtitlesEnabled
+                                    },
+                                    testTag = "player_subtitle_toggle"
+                                )
+                            }
+                            TvActionButton(
+                                label = "Tutup HUD",
+                                icon = Icons.Filled.Tune,
+                                onClick = { hudVisible = false },
+                                testTag = "player_hide_hud"
+                            )
+                        }
+                    }
+
+                    if (isCompact && !isolatedBlobVideoActive) {
+                        LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = CinemaEmerald.copy(alpha = 0.2f),
-                                border = BorderStroke(1.dp, CinemaEmerald.copy(alpha = 0.6f))
-                            ) {
-                                Text(
-                                    text = if (isolatedBlobVideoActive) "SERVER LK21 • FULLSCREEN" else "MEDIA3 • ${resolvedStream?.formatLabel ?: "HD"}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = CinemaEmerald,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            item {
+                                TvActionButton(
+                                    label = resizeOption.label,
+                                    icon = Icons.Filled.AspectRatio,
+                                    onClick = {
+                                        hudInteractionTick++
+                                        val entries = TvResizeOption.entries
+                                        resizeOption = entries[(resizeOption.ordinal + 1) % entries.size]
+                                    },
+                                    testTag = "player_aspect_ratio"
                                 )
                             }
-                            if (!isolatedBlobVideoActive) {
-                                Text(
-                                    text = resizeOption.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TextSecondary
+                            item {
+                                TvActionButton(
+                                    label = "${playbackSpeed}x",
+                                    icon = Icons.Filled.Speed,
+                                    onClick = {
+                                        hudInteractionTick++
+                                        val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f)
+                                        val next = speeds[(speeds.indexOf(playbackSpeed) + 1) % speeds.size]
+                                        playbackSpeed = next
+                                    },
+                                    testTag = "player_speed"
+                                )
+                            }
+                            item {
+                                TvActionButton(
+                                    label = if (subtitlesEnabled) "Sub: ON" else "Sub: OFF",
+                                    icon = Icons.Filled.ClosedCaption,
+                                    isPrimary = subtitlesEnabled,
+                                    onClick = {
+                                        hudInteractionTick++
+                                        subtitlesEnabled = !subtitlesEnabled
+                                    },
+                                    testTag = "player_subtitle_toggle"
                                 )
                             }
                         }
                     }
-                    if (!isolatedBlobVideoActive) {
-                        TvActionButton(
-                            label = resizeOption.label,
-                            icon = Icons.Filled.AspectRatio,
-                            onClick = {
-                                hudInteractionTick++
-                                val entries = TvResizeOption.entries
-                                resizeOption = entries[(resizeOption.ordinal + 1) % entries.size]
-                            },
-                            testTag = "player_aspect_ratio"
-                        )
-                        TvActionButton(
-                            label = "${playbackSpeed}x",
-                            icon = Icons.Filled.Speed,
-                            onClick = {
-                                hudInteractionTick++
-                                val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f)
-                                val next = speeds[(speeds.indexOf(playbackSpeed) + 1) % speeds.size]
-                                playbackSpeed = next
-                            },
-                            testTag = "player_speed"
-                        )
-                        TvActionButton(
-                            label = if (subtitlesEnabled) "Sub: ON" else "Sub: OFF",
-                            icon = Icons.Filled.ClosedCaption,
-                            isPrimary = subtitlesEnabled,
-                            onClick = {
-                                hudInteractionTick++
-                                subtitlesEnabled = !subtitlesEnabled
-                            },
-                            testTag = "player_subtitle_toggle"
-                        )
-                    }
-                    TvActionButton(
-                        label = "Tutup HUD",
-                        icon = Icons.Filled.Tune,
-                        onClick = { hudVisible = false },
-                        testTag = "player_hide_hud"
-                    )
                 }
 
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .widthIn(max = 1040.dp)
                         .align(Alignment.BottomCenter),
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = CinemaSurface.copy(alpha = 0.92f),
                     border = BorderStroke(1.dp, CinemaCardBorder)
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.padding(
+                            horizontal = if (isCompact) 14.dp else 20.dp,
+                            vertical = if (isShortHeight || isCompact) 10.dp else 14.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (!isolatedBlobVideoActive) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
                                     text = formatDurationMs(currentPosMs),
@@ -1573,13 +1637,13 @@ fun TvPlayerScreen(
                             }
                         }
 
-                        if (servers.size > 1) {
+                        if (servers.isNotEmpty()) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = "Server LK21:",
+                                    text = "Server (${servers.size}):",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = TextSecondary
                                 )

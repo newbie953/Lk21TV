@@ -1,6 +1,12 @@
 package com.example.ui.components
 
+import android.app.UiModeManager
+import android.content.Context
+import android.content.res.Configuration
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.webkit.WebView
 import androidx.compose.animation.animateColorAsState
@@ -17,16 +23,19 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -35,13 +44,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -50,11 +57,13 @@ import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
@@ -79,12 +88,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
@@ -106,7 +115,11 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.roundToInt
+
+fun isAndroidTvDevice(context: Context): Boolean {
+    val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+}
 
 fun isRemoteConfirmKey(key: Key): Boolean =
     key == Key.DirectionCenter || key == Key.Enter || key == Key.NumPadEnter
@@ -213,7 +226,7 @@ fun MoviePosterCard(
     movie: MovieItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    cardWidthDp: Int = 156
+    cardWidthDp: Int? = 156
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
@@ -228,9 +241,14 @@ fun MoviePosterCard(
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
     val scope = rememberCoroutineScope()
 
+    val widthModifier = if (cardWidthDp != null) {
+        modifier.width(cardWidthDp.dp)
+    } else {
+        modifier.fillMaxWidth()
+    }
+
     Column(
-        modifier = modifier
-            .width(cardWidthDp.dp)
+        modifier = widthModifier
             .testTag("movie_card_${movie.id.hashCode()}")
             .scale(scale)
             .bringIntoViewRequester(bringIntoViewRequester)
@@ -386,7 +404,7 @@ fun TvNavigationRail(
 ) {
     var railHasFocus by remember { mutableStateOf(false) }
     val railWidth by animateDpAsState(
-        targetValue = if (railHasFocus) 216.dp else 80.dp,
+        targetValue = if (railHasFocus) 208.dp else 76.dp,
         animationSpec = spring(stiffness = 400f),
         label = "railWidth"
     )
@@ -409,9 +427,10 @@ fun TvNavigationRail(
             )
             .statusBarsPadding()
             .navigationBarsPadding()
+            .displayCutoutPadding()
             .verticalScroll(rememberScrollState())
             .onFocusChanged { railHasFocus = it.hasFocus }
-            .padding(vertical = 20.dp, horizontal = 12.dp),
+            .padding(vertical = 16.dp, horizontal = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // Brand Logo Header
@@ -527,11 +546,67 @@ private fun TvRailItem(
 }
 
 @Composable
+fun TvBottomNavigationBar(
+    selectedTab: RemoteDestination,
+    onSelectTab: (RemoteDestination) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    NavigationBar(
+        modifier = modifier,
+        containerColor = CinemaSurface.copy(alpha = 0.97f),
+        contentColor = TextPrimary,
+        windowInsets = WindowInsets.navigationBars
+    ) {
+        RemoteDestination.entries.forEach { dest ->
+            val selected = dest == selectedTab
+            val shortLabel = when (dest) {
+                RemoteDestination.HOME -> "Beranda"
+                RemoteDestination.SEARCH -> "Cari"
+                RemoteDestination.CATEGORIES -> "Kategori"
+                RemoteDestination.FAVORITES -> "Favorit"
+                RemoteDestination.SETTINGS -> "Atur"
+            }
+            NavigationBarItem(
+                selected = selected,
+                onClick = { onSelectTab(dest) },
+                icon = {
+                    Icon(
+                        imageVector = destinationIcon(dest, selected),
+                        contentDescription = dest.label,
+                        modifier = Modifier.size(22.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = shortLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                alwaysShowLabel = selected,
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = CinemaCrimsonBright,
+                    selectedTextColor = TextPrimary,
+                    indicatorColor = CinemaCrimson.copy(alpha = 0.22f),
+                    unselectedIconColor = TextSecondary,
+                    unselectedTextColor = TextSecondary
+                ),
+                modifier = Modifier.testTag("bottom_nav_${dest.name.lowercase()}")
+            )
+        }
+    }
+}
+
+@Composable
 fun TvTopStatusBar(
     currentTab: RemoteDestination,
     sourceUrl: String,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { isAndroidTvDevice(context) }
     var timeText by remember { mutableStateOf("") }
     androidx.compose.runtime.LaunchedEffect(Unit) {
         val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -541,82 +616,101 @@ fun TvTopStatusBar(
         }
     }
 
-    Row(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 28.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+            .statusBarsPadding()
+            .displayCutoutPadding()
     ) {
+        val isCompact = maxWidth < 520.dp
+        val hPad = if (isCompact) 16.dp else 28.dp
+        val vPad = if (isCompact) 10.dp else 14.dp
+
         Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = hPad, vertical = vPad),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = CinemaCrimson.copy(alpha = 0.22f),
-                border = BorderStroke(1.dp, CinemaCrimson.copy(alpha = 0.6f))
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (isCompact) 8.dp else 12.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = CinemaCrimson.copy(alpha = 0.22f),
+                    border = BorderStroke(1.dp, CinemaCrimson.copy(alpha = 0.6f))
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Tv,
-                        contentDescription = null,
-                        tint = CinemaCrimsonBright,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = if (isCompact) 8.dp else 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tv,
+                            contentDescription = null,
+                            tint = CinemaCrimsonBright,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (isTv) "ANDROID TV" else stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Text(
+                    text = currentTab.label,
+                    style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (!isCompact) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CinemaSurfaceElevated,
+                        border = BorderStroke(1.dp, CinemaCardBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.LiveTv,
+                                contentDescription = null,
+                                tint = CinemaEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = sourceUrl.removePrefix("https://").trimEnd('/'),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (timeText.isNotBlank()) {
                     Text(
-                        text = "ANDROID TV",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = timeText,
+                        style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
                         color = TextPrimary
                     )
                 }
-            }
-
-            Text(
-                text = currentTab.label,
-                style = MaterialTheme.typography.titleLarge,
-                color = TextPrimary
-            )
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = CinemaSurfaceElevated,
-                border = BorderStroke(1.dp, CinemaCardBorder)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.LiveTv,
-                        contentDescription = null,
-                        tint = CinemaEmerald,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Text(
-                        text = sourceUrl.removePrefix("https://").trimEnd('/'),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary
-                    )
-                }
-            }
-
-            if (timeText.isNotBlank()) {
-                Text(
-                    text = timeText,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = TextPrimary
-                )
             }
         }
     }
@@ -628,7 +722,6 @@ private fun destinationIcon(destination: RemoteDestination, active: Boolean): Im
         RemoteDestination.SEARCH -> if (active) Icons.Filled.Search else Icons.Outlined.Search
         RemoteDestination.CATEGORIES -> if (active) Icons.Filled.Category else Icons.Outlined.Category
         RemoteDestination.FAVORITES -> if (active) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder
-        RemoteDestination.PORTAL -> if (active) Icons.Filled.Language else Icons.Outlined.Language
         RemoteDestination.SETTINGS -> if (active) Icons.Filled.Settings else Icons.Outlined.Settings
     }
 }
@@ -653,41 +746,20 @@ fun RemoteHintFooter(
     }
 }
 
-@Composable
-fun VirtualCursorPointer(
-    cursorX: Float,
-    cursorY: Float,
-    visible: Boolean
-) {
-    if (!visible) return
-    Box(
-        modifier = Modifier
-            .offset { IntOffset((cursorX - 16).roundToInt(), (cursorY - 16).roundToInt()) }
-            .size(32.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(CircleShape)
-                .background(CinemaCrimson.copy(alpha = 0.32f))
-                .border(2.5.dp, FocusRingWhite, CircleShape)
-        )
-        Box(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .size(10.dp)
-                .clip(CircleShape)
-                .background(CinemaGold)
-        )
-    }
-}
-
 fun dispatchTouchClickToWebView(webView: WebView, x: Float, y: Float) {
     val downTime = SystemClock.uptimeMillis()
-    val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
-    val upEvent = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, x, y, 0)
+    val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0).apply {
+        source = InputDevice.SOURCE_TOUCHSCREEN
+    }
     webView.dispatchTouchEvent(downEvent)
-    webView.dispatchTouchEvent(upEvent)
     downEvent.recycle()
-    upEvent.recycle()
+
+    Handler(Looper.getMainLooper()).postDelayed({
+        val upTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 10L)
+        val upEvent = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        runCatching { webView.dispatchTouchEvent(upEvent) }
+        upEvent.recycle()
+    }, 40L)
 }

@@ -3,9 +3,11 @@ package com.example.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,22 +50,31 @@ fun FavoritesTvScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     val activeList = if (selectedTab == 0) favorites else history
 
+    @OptIn(ExperimentalLayoutApi::class)
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 700.dp
-        val pad = if (isWide) 28.dp else 16.dp
-        val columns = if (isWide) GridCells.Adaptive(152.dp) else GridCells.Fixed(2)
+        val isCompact = maxWidth < 600.dp
+        val isWide = maxWidth >= 900.dp
+        val pad = if (isCompact) 16.dp else 28.dp
+        val columns = GridCells.Adaptive(
+            minSize = when {
+                isCompact -> 114.dp
+                isWide -> 164.dp
+                else -> 140.dp
+            }
+        )
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .displayCutoutPadding()
                 .padding(start = pad, end = pad, top = 4.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 TvActionButton(
                     label = "Favorit Saya (${favorites.size})",
@@ -79,7 +90,6 @@ fun FavoritesTvScreen(
                     onClick = { selectedTab = 1 },
                     testTag = "tab_history"
                 )
-                Spacer(modifier = Modifier.weight(1f))
                 if (activeList.isNotEmpty()) {
                     TvActionButton(
                         label = "Bersihkan",
@@ -128,7 +138,7 @@ fun FavoritesTvScreen(
                     itemsIndexed(activeList, key = { idx, m -> "${selectedTab}_${idx}_${m.detailUrl}" }) { _, movie ->
                         MoviePosterCard(
                             movie = movie,
-                            cardWidthDp = if (isWide) 152 else 148,
+                            cardWidthDp = null,
                             onClick = { onMovieClick(movie) }
                         )
                     }

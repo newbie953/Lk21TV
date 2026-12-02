@@ -16,13 +16,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,7 +38,6 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -106,7 +109,8 @@ fun HomeTvScreen(
     onMovieClick: (MovieItem) -> Unit,
     onToggleFavorite: (MovieItem) -> Unit,
     onRetry: () -> Unit,
-    onOpenPortal: (String) -> Unit,
+    onOpenCategoriesTab: () -> Unit,
+    onSelectChannel: (GenreLink) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val primaryFocusRequester = remember { FocusRequester() }
@@ -121,13 +125,30 @@ fun HomeTvScreen(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val horizontalPad = 28.dp
-        val cardWidth = if (maxWidth >= 900.dp) 168 else 148
+        val isCompact = maxWidth < 600.dp
+        val isShortHeight = maxHeight < 480.dp
+        val horizontalPad = when {
+            isCompact -> 16.dp
+            maxWidth >= 900.dp -> 32.dp
+            else -> 24.dp
+        }
+        val cardWidth = when {
+            maxWidth >= 1000.dp -> 172
+            maxWidth >= 600.dp -> 148
+            else -> 124
+        }
+        val channelCardWidth = when {
+            isCompact -> 186.dp
+            maxWidth >= 900.dp -> 244.dp
+            else -> 212.dp
+        }
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(22.dp)
+            modifier = Modifier
+                .fillMaxSize()
+                .displayCutoutPadding(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isCompact) 16.dp else 22.dp)
         ) {
             when (catalogState) {
                 is CatalogState.Loading -> {
@@ -135,7 +156,7 @@ fun HomeTvScreen(
                         HeroLoadingBanner(
                             baseUrl = baseUrl,
                             horizontalPad = horizontalPad,
-                            onOpenPortal = { onOpenPortal(baseUrl) }
+                            isCompact = isCompact
                         )
                     }
                 }
@@ -145,8 +166,10 @@ fun HomeTvScreen(
                         TvChannelHubHero(
                             targetUrl = catalogState.targetUrl,
                             horizontalPad = horizontalPad,
+                            isCompact = isCompact,
+                            isShortHeight = isShortHeight,
                             primaryFocusRequester = primaryFocusRequester,
-                            onWatchDirect = { onOpenPortal(catalogState.targetUrl) },
+                            onBrowseCategories = onOpenCategoriesTab,
                             onRefreshCatalog = onRetry
                         )
                     }
@@ -156,7 +179,8 @@ fun HomeTvScreen(
                             title = "Saluran Film & Genre LK21",
                             channels = catalogState.genres,
                             horizontalPad = horizontalPad,
-                            onChannelClick = { genre -> onOpenPortal(genre.url) }
+                            channelCardWidth = channelCardWidth,
+                            onChannelClick = onSelectChannel
                         )
                     }
                 }
@@ -167,8 +191,7 @@ fun HomeTvScreen(
                             message = catalogState.message,
                             horizontalPad = horizontalPad,
                             primaryFocusRequester = primaryFocusRequester,
-                            onRetry = onRetry,
-                            onOpenPortal = { onOpenPortal(catalogState.targetUrl) }
+                            onRetry = onRetry
                         )
                     }
                 }
@@ -183,10 +206,11 @@ fun HomeTvScreen(
                                 sourceUrl = catalogState.sourceUrl,
                                 isFavorite = isFav,
                                 horizontalPad = horizontalPad,
+                                isCompact = isCompact,
+                                isShortHeight = isShortHeight,
                                 primaryFocusRequester = primaryFocusRequester,
                                 onWatchClick = { onMovieClick(featured) },
                                 onFavoriteClick = { onToggleFavorite(featured) },
-                                onOpenPortal = { onOpenPortal(catalogState.sourceUrl) },
                                 onRefresh = onRetry
                             )
                         }
@@ -256,19 +280,22 @@ fun HomeTvScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TvChannelHubHero(
     targetUrl: String,
     horizontalPad: Dp,
+    isCompact: Boolean,
+    isShortHeight: Boolean,
     primaryFocusRequester: FocusRequester,
-    onWatchDirect: () -> Unit,
+    onBrowseCategories: () -> Unit,
     onRefreshCatalog: () -> Unit
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = horizontalPad)
-            .height(290.dp)
+            .heightIn(min = if (isShortHeight) 200.dp else if (isCompact) 220.dp else 270.dp)
             .clip(RoundedCornerShape(22.dp))
             .border(1.dp, CinemaCardBorder, RoundedCornerShape(22.dp))
     ) {
@@ -276,16 +303,16 @@ private fun TvChannelHubHero(
             painter = painterResource(R.drawable.img_cinema_backdrop),
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.matchParentSize()
         )
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .matchParentSize()
                 .background(
                     Brush.horizontalGradient(
                         colors = listOf(
                             CinemaObsidian.copy(alpha = 0.96f),
-                            CinemaObsidian.copy(alpha = 0.78f),
+                            CinemaObsidian.copy(alpha = 0.80f),
                             Color.Transparent
                         )
                     )
@@ -293,8 +320,8 @@ private fun TvChannelHubHero(
         )
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(28.dp),
+                .fillMaxWidth()
+                .padding(if (isCompact) 18.dp else 28.dp),
             verticalArrangement = Arrangement.Bottom
         ) {
             Surface(
@@ -302,7 +329,7 @@ private fun TvChannelHubHero(
                 color = CinemaCrimson.copy(alpha = 0.9f)
             ) {
                 Text(
-                    text = "LAYARTV • BIOSKOP ANDROID TV",
+                    text = "LAYARTV • BIOSKOP MULTI-LAYAR",
                     style = MaterialTheme.typography.labelMedium,
                     color = TextPrimary,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -310,34 +337,38 @@ private fun TvChannelHubHero(
             }
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Nonton Film LK21 di Layar TV",
-                style = MaterialTheme.typography.displayMedium,
+                text = "Nonton Film LK21 di Layar TV & Perangkat Anda",
+                style = if (isCompact) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.displayMedium,
                 color = TextPrimary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Pilih saluran kategori di bawah atau buka katalog langsung dari ${targetUrl.removePrefix("https://").trimEnd('/')} dengan navigasi remote TV.",
+                text = "Pilih saluran kategori di bawah atau muat ulang katalog dari ${targetUrl.removePrefix("https://").trimEnd('/')}.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = TextSecondary,
-                maxLines = 2
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Spacer(modifier = Modifier.height(14.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 TvActionButton(
-                    label = "Buka Katalog Film",
-                    icon = Icons.Filled.PlayArrow,
+                    label = "Muat Ulang Katalog",
+                    icon = Icons.Filled.Refresh,
                     isPrimary = true,
-                    onClick = onWatchDirect,
+                    onClick = onRefreshCatalog,
                     modifier = Modifier.focusRequester(primaryFocusRequester),
-                    testTag = "hub_watch_button"
+                    testTag = "hub_refresh_button"
                 )
                 TvActionButton(
-                    label = "Muat Katalog Kartu",
-                    icon = Icons.Filled.Refresh,
-                    onClick = onRefreshCatalog,
-                    testTag = "hub_refresh_button"
+                    label = "Jelajahi Kategori",
+                    icon = Icons.Filled.PlayArrow,
+                    onClick = onBrowseCategories,
+                    testTag = "hub_categories_button"
                 )
             }
         }
@@ -349,6 +380,7 @@ private fun TvChannelsCarousel(
     title: String,
     channels: List<GenreLink>,
     horizontalPad: Dp,
+    channelCardWidth: Dp,
     onChannelClick: (GenreLink) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -360,7 +392,7 @@ private fun TvChannelsCarousel(
         )
         LazyRow(
             contentPadding = PaddingValues(horizontal = horizontalPad),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             itemsIndexed(
                 items = channels,
@@ -369,6 +401,7 @@ private fun TvChannelsCarousel(
                 TvChannelWideCard(
                     genre = genre,
                     accentIndex = idx,
+                    cardWidth = channelCardWidth,
                     onClick = { onChannelClick(genre) }
                 )
             }
@@ -381,6 +414,7 @@ private fun TvChannelsCarousel(
 private fun TvChannelWideCard(
     genre: GenreLink,
     accentIndex: Int,
+    cardWidth: Dp,
     onClick: () -> Unit
 ) {
     var isFocused by remember { mutableStateOf(false) }
@@ -406,7 +440,7 @@ private fun TvChannelWideCard(
 
     Box(
         modifier = Modifier
-            .width(236.dp)
+            .width(cardWidth)
             .aspectRatio(16f / 9f)
             .scale(scale)
             .bringIntoViewRequester(bringIntoViewRequester)
@@ -495,28 +529,30 @@ private fun TvChannelWideCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HeroMovieBanner(
     movie: MovieItem,
     sourceUrl: String,
     isFavorite: Boolean,
     horizontalPad: Dp,
+    isCompact: Boolean,
+    isShortHeight: Boolean,
     primaryFocusRequester: FocusRequester,
     onWatchClick: () -> Unit,
     onFavoriteClick: () -> Unit,
-    onOpenPortal: () -> Unit,
     onRefresh: () -> Unit
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(320.dp)
+            .heightIn(min = if (isShortHeight) 210.dp else if (isCompact) 240.dp else 300.dp)
     ) {
         Image(
             painter = painterResource(R.drawable.img_cinema_backdrop),
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.matchParentSize()
         )
 
         if (movie.posterUrl.isNotBlank()) {
@@ -525,15 +561,15 @@ private fun HeroMovieBanner(
                 contentDescription = movie.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 240.dp),
-                alpha = 0.48f
+                    .matchParentSize()
+                    .padding(start = if (isCompact) 0.dp else 200.dp),
+                alpha = if (isCompact) 0.34f else 0.48f
             )
         }
 
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .matchParentSize()
                 .background(
                     Brush.horizontalGradient(
                         colors = listOf(
@@ -547,44 +583,46 @@ private fun HeroMovieBanner(
 
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .matchParentSize()
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
                             Color.Transparent,
                             CinemaObsidian
                         ),
-                        startY = 170f
+                        startY = 140f
                     )
                 )
         )
 
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = horizontalPad, vertical = 20.dp),
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPad, vertical = if (isCompact) 14.dp else 20.dp),
             verticalAlignment = Alignment.Bottom
         ) {
-            if (movie.posterUrl.isNotBlank()) {
+            if (movie.posterUrl.isNotBlank() && !isCompact) {
+                val posterW = if (isShortHeight) 114.dp else 148.dp
+                val posterH = if (isShortHeight) 170.dp else 222.dp
                 AsyncImage(
                     model = movie.posterUrl,
                     contentDescription = movie.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .width(150.dp)
-                        .height(225.dp)
+                        .width(posterW)
+                        .height(posterH)
                         .clip(RoundedCornerShape(14.dp))
                 )
-                Spacer(modifier = Modifier.width(24.dp))
+                Spacer(modifier = Modifier.width(20.dp))
             }
 
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
@@ -595,6 +633,8 @@ private fun HeroMovieBanner(
                             text = "LIVE • ${sourceUrl.removePrefix("https://").trimEnd('/')}",
                             style = MaterialTheme.typography.labelMedium,
                             color = CinemaEmerald,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
@@ -638,15 +678,15 @@ private fun HeroMovieBanner(
 
                 Text(
                     text = movie.title,
-                    style = MaterialTheme.typography.displayMedium,
+                    style = if (isCompact || isShortHeight) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.displayMedium,
                     color = TextPrimary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     TvActionButton(
                         label = stringResource(R.string.action_watch_now),
@@ -661,12 +701,6 @@ private fun HeroMovieBanner(
                         icon = if (isFavorite) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
                         onClick = onFavoriteClick,
                         testTag = "hero_favorite_button"
-                    )
-                    TvActionButton(
-                        label = "Mode Web TV",
-                        icon = Icons.Filled.Language,
-                        onClick = onOpenPortal,
-                        testTag = "hero_portal_button"
                     )
                     TvActionButton(
                         label = "Segarkan",
@@ -684,13 +718,13 @@ private fun HeroMovieBanner(
 private fun HeroLoadingBanner(
     baseUrl: String,
     horizontalPad: Dp,
-    onOpenPortal: () -> Unit
+    isCompact: Boolean
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = horizontalPad, vertical = 10.dp)
-            .height(270.dp)
+            .heightIn(min = if (isCompact) 180.dp else 220.dp)
             .clip(RoundedCornerShape(22.dp))
             .background(CinemaSurface)
     ) {
@@ -699,12 +733,12 @@ private fun HeroLoadingBanner(
             contentDescription = null,
             contentScale = ContentScale.Crop,
             alpha = 0.45f,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.matchParentSize()
         )
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(28.dp),
+                .fillMaxWidth()
+                .padding(if (isCompact) 18.dp else 28.dp),
             verticalArrangement = Arrangement.Center
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -714,37 +748,30 @@ private fun HeroLoadingBanner(
                     modifier = Modifier.size(32.dp)
                 )
                 Spacer(modifier = Modifier.width(16.dp))
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = stringResource(R.string.loading_catalog),
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = if (isCompact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
                         color = TextPrimary
                     )
                     Text(
-                        text = "Menyiapkan katalog film dari $baseUrl",
+                        text = "Menghubungkan ke $baseUrl & memverifikasi Cloudflare otomatis…",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(18.dp))
-            TvActionButton(
-                label = "Tampilkan Mode Web TV",
-                icon = Icons.Filled.Language,
-                onClick = onOpenPortal,
-                testTag = "loading_open_portal"
-            )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ErrorBannerCard(
     message: String,
     horizontalPad: Dp,
     primaryFocusRequester: FocusRequester,
-    onRetry: () -> Unit,
-    onOpenPortal: () -> Unit
+    onRetry: () -> Unit
 ) {
     Surface(
         modifier = Modifier
@@ -755,7 +782,7 @@ private fun ErrorBannerCard(
         border = BorderStroke(1.dp, CinemaCardBorder)
     ) {
         Column(
-            modifier = Modifier.padding(24.dp),
+            modifier = Modifier.padding(22.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
@@ -768,19 +795,16 @@ private fun ErrorBannerCard(
                 style = MaterialTheme.typography.bodyLarge,
                 color = TextSecondary
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TvActionButton(
-                    label = stringResource(R.string.action_open_portal),
-                    icon = Icons.Filled.Language,
-                    isPrimary = true,
-                    onClick = onOpenPortal,
-                    modifier = Modifier.focusRequester(primaryFocusRequester),
-                    testTag = "error_open_portal"
-                )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 TvActionButton(
                     label = stringResource(R.string.action_retry),
                     icon = Icons.Filled.Refresh,
+                    isPrimary = true,
                     onClick = onRetry,
+                    modifier = Modifier.focusRequester(primaryFocusRequester),
                     testTag = "error_retry"
                 )
             }

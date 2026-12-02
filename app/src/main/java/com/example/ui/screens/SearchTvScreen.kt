@@ -1,12 +1,12 @@
 package com.example.ui.screens
 
-import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,7 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -49,26 +48,38 @@ import com.example.ui.theme.TextSecondary
 @Composable
 fun SearchTvScreen(
     query: String,
+    sourceUrl: String = "",
     results: List<MovieItem>,
     isLoading: Boolean,
     statusMessage: String?,
-    baseUrl: String,
     onQueryChange: (String) -> Unit,
     onSearch: (String) -> Unit,
     onMovieClick: (MovieItem) -> Unit,
-    onOpenPortal: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val quickTags = listOf("Action", "Horror", "Comedy", "Korea", "Indonesia", "Anime", "Marvel", "2025")
+    val sourceHost = androidx.compose.runtime.remember(sourceUrl) {
+        runCatching { android.net.Uri.parse(sourceUrl).host?.takeIf { it.isNotBlank() } }
+            .getOrNull()
+            ?: sourceUrl.removePrefix("https://").removePrefix("http://").trimEnd('/').ifBlank { "situs sumber" }
+    }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 700.dp
-        val pad = if (isWide) 28.dp else 16.dp
-        val columns = if (isWide) GridCells.Adaptive(152.dp) else GridCells.Fixed(2)
+        val isCompact = maxWidth < 600.dp
+        val isWide = maxWidth >= 900.dp
+        val pad = if (isCompact) 16.dp else 28.dp
+        val columns = GridCells.Adaptive(
+            minSize = when {
+                isCompact -> 114.dp
+                isWide -> 164.dp
+                else -> 140.dp
+            }
+        )
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .displayCutoutPadding()
                 .padding(start = pad, end = pad, top = 4.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -146,7 +157,7 @@ fun SearchTvScreen(
                         CircularProgressIndicator(color = CinemaCrimson)
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "Mencari \"$query\" di tv13.lk21official.cc…",
+                            text = "Mencari \"$query\" di $sourceHost…",
                             style = MaterialTheme.typography.bodyLarge,
                             color = TextSecondary
                         )
@@ -164,7 +175,7 @@ fun SearchTvScreen(
                         itemsIndexed(results, key = { idx, item -> "${idx}_${item.detailUrl}" }) { _, movie ->
                             MoviePosterCard(
                                 movie = movie,
-                                cardWidthDp = if (isWide) 152 else 148,
+                                cardWidthDp = null,
                                 onClick = { onMovieClick(movie) }
                             )
                         }
@@ -186,13 +197,12 @@ fun SearchTvScreen(
                         )
                         if (query.isNotBlank()) {
                             Spacer(modifier = Modifier.height(14.dp))
-                            val searchPortalUrl = "${baseUrl.trimEnd('/')}/?s=${Uri.encode(query.trim())}"
                             TvActionButton(
-                                label = "Cari di Mode Web TV",
-                                icon = Icons.Filled.Language,
+                                label = "Cari Lagi",
+                                icon = Icons.Filled.Search,
                                 isPrimary = true,
-                                onClick = { onOpenPortal(searchPortalUrl) },
-                                testTag = "search_open_portal"
+                                onClick = { onSearch(query) },
+                                testTag = "search_retry_button"
                             )
                         }
                     }

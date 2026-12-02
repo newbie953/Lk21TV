@@ -4,13 +4,17 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,29 +53,34 @@ import com.example.ui.theme.TextSecondary
 fun SettingsTvScreen(
     currentBaseUrl: String,
     adBlockEnabled: Boolean,
-    cursorSpeed: Float,
     onSaveBaseUrl: (String) -> Unit,
     onToggleAdBlock: (Boolean) -> Unit,
-    onChangeCursorSpeed: (Float) -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var urlInput by remember(currentBaseUrl) { mutableStateOf(currentBaseUrl) }
     var savedFeedback by remember { mutableStateOf(false) }
 
+    @OptIn(ExperimentalLayoutApi::class)
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 700.dp
-        val pad = if (isWide) 28.dp else 16.dp
+        val isCompact = maxWidth < 560.dp
+        val pad = if (isCompact) 16.dp else 28.dp
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .displayCutoutPadding(),
             contentPadding = PaddingValues(start = pad, end = pad, top = 4.dp, bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
 
             // Mirror URL Config
             item {
                 Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 960.dp),
                     shape = RoundedCornerShape(18.dp),
                     color = CinemaSurfaceElevated,
                     border = BorderStroke(1.dp, CinemaCardBorder)
@@ -118,7 +127,10 @@ fun SettingsTvScreen(
                                 .fillMaxWidth()
                                 .testTag("settings_url_input")
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             TvActionButton(
                                 label = if (savedFeedback) "Tersimpan" else "Simpan & Muat",
                                 icon = Icons.Filled.Check,
@@ -144,9 +156,12 @@ fun SettingsTvScreen(
                 }
             }
 
-            // AdBlocker & Cursor Speed
+            // AdBlocker & History
             item {
                 Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 960.dp),
                     shape = RoundedCornerShape(18.dp),
                     color = CinemaSurfaceElevated,
                     border = BorderStroke(1.dp, CinemaCardBorder)
@@ -165,12 +180,20 @@ fun SettingsTvScreen(
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = "Proteksi Iklan & Kecepatan Kursor Remote",
+                                text = "Proteksi Iklan & Verifikasi Otomatis",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = TextPrimary
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = "Verifikasi Cloudflare berjalan otomatis di latar belakang tanpa membuka halaman web.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             TvActionButton(
                                 label = if (adBlockEnabled) "Blokir Pop-up Iklan: AKTIF" else "Blokir Pop-up Iklan: NONAKTIF",
                                 isPrimary = adBlockEnabled,
@@ -184,31 +207,6 @@ fun SettingsTvScreen(
                                 testTag = "settings_clear_history"
                             )
                         }
-                        Text(
-                            text = "Kecepatan Kursor Remote D-Pad:",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = TextSecondary
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvActionButton(
-                                label = "Lambat",
-                                isPrimary = cursorSpeed <= 13f,
-                                onClick = { onChangeCursorSpeed(12f) },
-                                testTag = "cursor_slow"
-                            )
-                            TvActionButton(
-                                label = "Normal",
-                                isPrimary = cursorSpeed in 14f..22f,
-                                onClick = { onChangeCursorSpeed(18f) },
-                                testTag = "cursor_normal"
-                            )
-                            TvActionButton(
-                                label = "Cepat",
-                                isPrimary = cursorSpeed >= 23f,
-                                onClick = { onChangeCursorSpeed(28f) },
-                                testTag = "cursor_fast"
-                            )
-                        }
                     }
                 }
             }
@@ -216,6 +214,9 @@ fun SettingsTvScreen(
             // TV Remote Control Guide
             item {
                 Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 960.dp),
                     shape = RoundedCornerShape(18.dp),
                     color = CinemaSurfaceElevated,
                     border = BorderStroke(1.dp, CinemaGold.copy(alpha = 0.4f))
@@ -239,10 +240,10 @@ fun SettingsTvScreen(
                                 color = TextPrimary
                             )
                         }
-                        RemoteGuideRow("Tombol Panah (▲ ▼ ◀ ▶)", "Pindah fokus film, menu, atau gerakkan Kursor Remote.")
-                        RemoteGuideRow("Tombol OK / Tengah / Enter", "Pilih film, buka server, atau klik elemen pada Kursor Remote.")
-                        RemoteGuideRow("Tombol Kembali (Back)", "Mundur ke halaman sebelumnya atau keluar dari Mode Kursor.")
-                        RemoteGuideRow("Play / Pause / Rewind / FF", "Kontrol pemutaran video secara langsung saat menonton.")
+                        RemoteGuideRow("Tombol Panah (▲ ▼ ◀ ▶)", "Pindah fokus film, kategori, atau menu navigasi.", isCompact)
+                        RemoteGuideRow("Tombol OK / Tengah / Enter", "Pilih film, langsung putar video, atau ganti server.", isCompact)
+                        RemoteGuideRow("Tombol Kembali (Back)", "Mundur ke halaman sebelumnya atau keluar dari pemutar.", isCompact)
+                        RemoteGuideRow("Play / Pause / Rewind / FF", "Kontrol pemutaran video secara langsung saat menonton.", isCompact)
                     }
                 }
             }
@@ -251,23 +252,41 @@ fun SettingsTvScreen(
 }
 
 @Composable
-private fun RemoteGuideRow(keyName: String, description: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        Text(
-            text = keyName,
-            style = MaterialTheme.typography.labelLarge,
-            color = CinemaGold,
-            modifier = Modifier.width(190.dp)
-        )
-        Text(
-            text = description,
-            style = MaterialTheme.typography.bodyMedium,
-            color = TextSecondary,
-            modifier = Modifier.weight(1f)
-        )
+private fun RemoteGuideRow(keyName: String, description: String, isCompact: Boolean) {
+    if (isCompact) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = keyName,
+                style = MaterialTheme.typography.labelLarge,
+                color = CinemaGold
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(
+                text = keyName,
+                style = MaterialTheme.typography.labelLarge,
+                color = CinemaGold,
+                modifier = Modifier.width(200.dp)
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary,
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }

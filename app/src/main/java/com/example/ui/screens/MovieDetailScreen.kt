@@ -8,16 +8,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -69,6 +74,7 @@ import com.example.ui.theme.TextSecondary
 fun MovieDetailScreen(
     movie: MovieItem,
     detailState: DetailState,
+    sourceUrl: String = "",
     isFavorite: Boolean,
     onBack: () -> Unit,
     onPlay: (title: String, streamUrl: String, servers: List<StreamServer>, serverIdx: Int) -> Unit,
@@ -89,13 +95,16 @@ fun MovieDetailScreen(
     val resolvedDetail = (detailState as? DetailState.Success)?.detail
     val displayMovie = resolvedDetail?.movie ?: movie
 
+    @OptIn(ExperimentalLayoutApi::class)
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(CinemaObsidian)
     ) {
+        val isCompact = maxWidth < 600.dp
+        val isShortHeight = maxHeight < 480.dp
         val isWide = maxWidth >= 700.dp
-        val pad = if (isWide) 32.dp else 16.dp
+        val pad = if (isCompact) 16.dp else 32.dp
 
         // Fullscreen Backdrop
         Image(
@@ -131,9 +140,11 @@ fun MovieDetailScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding(),
-            contentPadding = PaddingValues(horizontal = pad, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .displayCutoutPadding(),
+            contentPadding = PaddingValues(horizontal = pad, vertical = if (isCompact) 14.dp else 20.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isCompact) 16.dp else 20.dp)
         ) {
             item {
                 Row(
@@ -153,6 +164,8 @@ fun MovieDetailScreen(
                 DetailHeaderSection(
                     movie = displayMovie,
                     detail = resolvedDetail,
+                    isCompact = isCompact,
+                    isShortHeight = isShortHeight,
                     isWide = isWide,
                     isFavorite = isFavorite,
                     isLoading = detailState is DetailState.Loading,
@@ -178,8 +191,14 @@ fun MovieDetailScreen(
                             modifier = Modifier.size(22.dp),
                             strokeWidth = 2.5.dp
                         )
+                        val sourceHost = remember(sourceUrl, displayMovie.detailUrl) {
+                            val candidate = sourceUrl.ifBlank { displayMovie.detailUrl }
+                            runCatching { android.net.Uri.parse(candidate).host?.takeIf { it.isNotBlank() } }
+                                .getOrNull()
+                                ?: candidate.removePrefix("https://").removePrefix("http://").trimEnd('/').ifBlank { "situs sumber" }
+                        }
                         Text(
-                            text = "Mengambil server video & sinopsis dari tv13.lk21official.cc…",
+                            text = "Mendeteksi server pemutar film dari $sourceHost…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
@@ -203,7 +222,10 @@ fun MovieDetailScreen(
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = TextPrimary
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
                                 TvActionButton(
                                     label = "Putar Langsung",
                                     icon = Icons.Filled.PlayArrow,
@@ -221,7 +243,7 @@ fun MovieDetailScreen(
                                     testTag = "detail_error_play"
                                 )
                                 TvActionButton(
-                                    label = "Coba Ekstrak Lagi",
+                                    label = "Muat Ulang Server",
                                     icon = Icons.Filled.Refresh,
                                     onClick = onRetry,
                                     testTag = "detail_error_retry"
@@ -236,7 +258,7 @@ fun MovieDetailScreen(
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "Pilih Server Pemutar",
+                            text = "Server Pemutar Tersedia (${resolvedDetail.servers.size})",
                             style = MaterialTheme.typography.headlineSmall,
                             color = TextPrimary
                         )
@@ -301,7 +323,7 @@ fun MovieDetailScreen(
                             itemsIndexed(resolvedDetail.relatedMovies, key = { idx, rel -> "${idx}_${rel.detailUrl}" }) { _, rel ->
                                 MoviePosterCard(
                                     movie = rel,
-                                    cardWidthDp = if (isWide) 152 else 132,
+                                    cardWidthDp = if (isWide) 152 else 124,
                                     onClick = { onOpenMovie(rel) }
                                 )
                             }
@@ -313,10 +335,13 @@ fun MovieDetailScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailHeaderSection(
     movie: MovieItem,
     detail: MovieDetail?,
+    isCompact: Boolean,
+    isShortHeight: Boolean,
     isWide: Boolean,
     isFavorite: Boolean,
     isLoading: Boolean,
@@ -324,12 +349,28 @@ private fun DetailHeaderSection(
     onPlayMain: () -> Unit,
     onToggleFavorite: () -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(24.dp),
-        verticalAlignment = Alignment.Top
+    val posterWidth = when {
+        isCompact -> 108.dp
+        isShortHeight -> 144.dp
+        else -> 204.dp
+    }
+    val posterHeight = when {
+        isCompact -> 162.dp
+        isShortHeight -> 216.dp
+        else -> 304.dp
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 1120.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        if (isWide) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(if (isCompact) 14.dp else 24.dp),
+            verticalAlignment = Alignment.Top
+        ) {
             AsyncImage(
                 model = movie.posterUrl,
                 contentDescription = movie.title,
@@ -337,126 +378,162 @@ private fun DetailHeaderSection(
                 error = painterResource(R.drawable.img_cinema_backdrop),
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .width(210.dp)
-                    .height(310.dp)
-                    .clip(RoundedCornerShape(18.dp))
+                    .width(posterWidth)
+                    .height(posterHeight)
+                    .clip(RoundedCornerShape(if (isCompact) 14.dp else 18.dp))
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = movie.title,
+                    style = if (isWide && !isShortHeight) MaterialTheme.typography.displayMedium else MaterialTheme.typography.headlineLarge,
+                    color = TextPrimary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (movie.quality.isNotBlank()) {
+                        Surface(shape = RoundedCornerShape(6.dp), color = CinemaCrimson) {
+                            Text(
+                                text = movie.quality,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (movie.rating.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.Star,
+                                contentDescription = null,
+                                tint = CinemaGold,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = movie.rating,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = CinemaGold
+                            )
+                        }
+                    }
+                    if (movie.year.isNotBlank()) {
+                        Text(
+                            text = movie.year,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TextSecondary
+                        )
+                    }
+                    if (detail?.country?.isNotBlank() == true) {
+                        Text(
+                            text = detail.country,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TextSecondary
+                        )
+                    }
+                }
+
+                if (detail != null && detail.genres.isNotEmpty()) {
+                    Text(
+                        text = detail.genres.joinToString(" • "),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CinemaGold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (!isCompact) {
+                    DetailExtraMetaAndActions(
+                        detail = detail,
+                        isFavorite = isFavorite,
+                        isLoading = isLoading,
+                        playFocusRequester = playFocusRequester,
+                        onPlayMain = onPlayMain,
+                        onToggleFavorite = onToggleFavorite
+                    )
+                }
+            }
+        }
+
+        if (isCompact) {
+            DetailExtraMetaAndActions(
+                detail = detail,
+                isFavorite = isFavorite,
+                isLoading = isLoading,
+                playFocusRequester = playFocusRequester,
+                onPlayMain = onPlayMain,
+                onToggleFavorite = onToggleFavorite
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailExtraMetaAndActions(
+    detail: MovieDetail?,
+    isFavorite: Boolean,
+    isLoading: Boolean,
+    playFocusRequester: FocusRequester,
+    onPlayMain: () -> Unit,
+    onToggleFavorite: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (detail?.synopsis?.isNotBlank() == true) {
+            Text(
+                text = detail.synopsis,
+                style = MaterialTheme.typography.bodyLarge,
+                color = TextSecondary,
+                maxLines = 5,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (detail?.director?.isNotBlank() == true) {
+            Text(
+                text = "Sutradara: ${detail.director}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+        }
+        if (detail?.actors?.isNotBlank() == true) {
+            Text(
+                text = "Pemeran: ${detail.actors}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        Spacer(modifier = Modifier.height(2.dp))
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = movie.title,
-                style = if (isWide) MaterialTheme.typography.displayMedium else MaterialTheme.typography.headlineLarge,
-                color = TextPrimary,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
+            TvActionButton(
+                label = "Putar Film",
+                icon = Icons.Filled.PlayArrow,
+                isPrimary = true,
+                onClick = onPlayMain,
+                modifier = Modifier.focusRequester(playFocusRequester),
+                testTag = "detail_play_button"
             )
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (movie.quality.isNotBlank()) {
-                    Surface(shape = RoundedCornerShape(6.dp), color = CinemaCrimson) {
-                        Text(
-                            text = movie.quality,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextPrimary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-                if (movie.rating.isNotBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Filled.Star,
-                            contentDescription = null,
-                            tint = CinemaGold,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = movie.rating,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = CinemaGold
-                        )
-                    }
-                }
-                if (movie.year.isNotBlank()) {
-                    Text(
-                        text = movie.year,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = TextSecondary
-                    )
-                }
-                if (detail?.country?.isNotBlank() == true) {
-                    Text(
-                        text = detail.country,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = TextSecondary
-                    )
-                }
-            }
-
-            if (detail != null && detail.genres.isNotEmpty()) {
-                Text(
-                    text = detail.genres.joinToString(" • "),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = CinemaGold
-                )
-            }
-
-            if (detail?.synopsis?.isNotBlank() == true) {
-                Text(
-                    text = detail.synopsis,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = TextSecondary,
-                    maxLines = 5,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (detail?.director?.isNotBlank() == true) {
-                Text(
-                    text = "Sutradara: ${detail.director}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary
-                )
-            }
-            if (detail?.actors?.isNotBlank() == true) {
-                Text(
-                    text = "Pemeran: ${detail.actors}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TvActionButton(
-                    label = if (isLoading) "Menyiapkan…" else "Putar Film",
-                    icon = Icons.Filled.PlayArrow,
-                    isPrimary = true,
-                    onClick = onPlayMain,
-                    modifier = Modifier.focusRequester(playFocusRequester),
-                    testTag = "detail_play_button"
-                )
-                TvActionButton(
-                    label = if (isFavorite) "Tersimpan" else "Favorit",
-                    icon = if (isFavorite) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                    onClick = onToggleFavorite,
-                    testTag = "detail_favorite_button"
-                )
-            }
+            TvActionButton(
+                label = if (isFavorite) "Tersimpan" else "Favorit",
+                icon = if (isFavorite) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                onClick = onToggleFavorite,
+                testTag = "detail_favorite_button"
+            )
         }
     }
 }

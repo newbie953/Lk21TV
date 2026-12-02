@@ -61,7 +61,6 @@ enum class RemoteDestination(val label: String) {
     SEARCH("Cari Film"),
     CATEGORIES("Kategori"),
     FAVORITES("Favorit"),
-    PORTAL("Browser TV"),
     SETTINGS("Pengaturan")
 }
 

@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -30,6 +31,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val baseUrl: StateFlow<String> = prefsRepo.baseUrlFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferencesRepository.DEFAULT_BASE_URL)
 
+    private val _resolvedBaseUrl = MutableStateFlow<String?>(null)
+    val activeSourceUrl: StateFlow<String> = combine(baseUrl, _resolvedBaseUrl) { base, resolved ->
+        resolved ?: base
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferencesRepository.DEFAULT_BASE_URL)
+
+    val isCloudflareVerifying: StateFlow<Boolean> = scraper.isCloudflareVerifying
+
     val favorites: StateFlow<List<MovieItem>> = prefsRepo.favoritesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -38,9 +46,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val adBlockEnabled: StateFlow<Boolean> = prefsRepo.adBlockEnabledFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
-
-    val cursorSpeed: StateFlow<Float> = prefsRepo.cursorSpeedFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 18f)
 
     private val _backStack = MutableStateFlow<List<AppScreen>>(
         listOf(AppScreen.MainTab(RemoteDestination.HOME))
@@ -77,9 +82,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _categoryError = MutableStateFlow<String?>(null)
     val categoryError: StateFlow<String?> = _categoryError.asStateFlow()
 
-    private val _portalUrl = MutableStateFlow(UserPreferencesRepository.DEFAULT_BASE_URL)
-    val portalUrl: StateFlow<String> = _portalUrl.asStateFlow()
-
     val curatedGenres: List<GenreLink> = listOf(
         GenreLink("Terbaru", "https://tv13.lk21official.cc/latest/"),
         GenreLink("Populer", "https://tv13.lk21official.cc/populer/"),
@@ -98,7 +100,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             val savedBase = prefsRepo.baseUrlFlow.first()
-            _portalUrl.value = savedBase
             loadHomeCatalog(savedBase)
         }
     }
@@ -107,10 +108,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scraper.attachWindowWebView(webView)
     }
 
+    fun cancelCloudflareVerification() {
+        scraper.cancelCloudflareVerification()
+    }
+
+    fun pauseScraperWebView() {
+        scraper.pauseAttachedWebView()
+    }
+
+    fun resumeScraperWebViewIfVerifying() {
+        scraper.resumeAttachedWebViewIfVerifying()
+    }
+
     fun selectTab(tab: RemoteDestination) {
-        if (tab == RemoteDestination.PORTAL) {
-            _portalUrl.value = baseUrl.value
-        }
         _backStack.value = listOf(AppScreen.MainTab(tab))
         if (tab == RemoteDestination.CATEGORIES && _categoryMovies.value.isEmpty() && !_categoryLoading.value) {
             val initialGenre = buildGenresList().firstOrNull()
@@ -120,14 +130,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openPortalAt(url: String) {
-        _portalUrl.value = url
-        _backStack.value = listOf(AppScreen.MainTab(RemoteDestination.PORTAL))
+    fun openCategoryTab(genre: GenreLink? = null) {
+        _backStack.value = listOf(AppScreen.MainTab(RemoteDestination.CATEGORIES))
+        val target = genre ?: buildGenresList().firstOrNull()
+        if (target != null) {
+            loadCategory(target)
+        }
     }
 
     fun openMovieDetail(movie: MovieItem) {
-        _backStack.value = _backStack.value + AppScreen.Detail(movie)
-        loadMovieDetail(movie)
+        val alignedMovie = remapMovieToActiveSource(movie)
+        _backStack.value = _backStack.value + AppScreen.Detail(alignedMovie)
+        loadMovieDetail(alignedMovie)
     }
 
     fun openPlayer(
@@ -138,15 +152,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         detailPageUrl: String,
         movieForHistory: MovieItem? = null
     ) {
+        val alignedDetailUrl = remapUrlToActiveSource(detailPageUrl)
+        val alignedServers = servers.map { srv ->
+            srv.copy(url = remapUrlToActiveSource(srv.url))
+        }
+        val alignedStreamUrl = remapUrlToActiveSource(streamUrl)
         if (movieForHistory != null) {
-            viewModelScope.launch { prefsRepo.addToHistory(movieForHistory) }
+            viewModelScope.launch { prefsRepo.addToHistory(remapMovieToActiveSource(movieForHistory)) }
         }
         _backStack.value = _backStack.value + AppScreen.Player(
             title = title,
-            streamUrl = streamUrl,
-            servers = servers,
+            streamUrl = alignedStreamUrl,
+            servers = alignedServers,
             selectedServerIndex = selectedIndex,
-            detailPageUrl = detailPageUrl
+            detailPageUrl = alignedDetailUrl
         )
     }
 
@@ -163,9 +182,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun mergeDiscoveredPlayerServers(discovered: List<StreamServer>) {
         if (discovered.isEmpty()) return
         val current = _backStack.value.lastOrNull() as? AppScreen.Player ?: return
-        val merged = (current.servers + discovered).distinctBy { it.url }
-        if (merged.size != current.servers.size) {
-            _backStack.value = _backStack.value.dropLast(1) + current.copy(servers = merged)
+        val nonArticleDiscovered = discovered.filter { it.url != current.detailPageUrl }
+        val baseList = if (nonArticleDiscovered.isNotEmpty()) {
+            (current.servers + discovered).filterNot { it.url == current.detailPageUrl }
+        } else {
+            current.servers + discovered
+        }
+        val merged = baseList
+            .groupBy { it.url }
+            .values
+            .map { group ->
+                group.firstOrNull { srv ->
+                    !srv.name.equals("Server Utama", ignoreCase = true) &&
+                        !srv.name.startsWith("Server ", ignoreCase = true)
+                } ?: group.first()
+            }
+            .ifEmpty { current.servers }
+
+        val updatedStreamUrl = if (current.streamUrl == current.detailPageUrl && merged.first().url != current.detailPageUrl) {
+            merged.first().url
+        } else {
+            current.streamUrl
+        }
+        val updatedIdx = merged.indexOfFirst { it.url == updatedStreamUrl }.takeIf { it >= 0 }
+            ?: current.selectedServerIndex.coerceIn(0, (merged.size - 1).coerceAtLeast(0))
+
+        if (merged != current.servers || updatedStreamUrl != current.streamUrl || updatedIdx != current.selectedServerIndex) {
+            _backStack.value = _backStack.value.dropLast(1) + current.copy(
+                streamUrl = updatedStreamUrl,
+                servers = merged,
+                selectedServerIndex = updatedIdx
+            )
         }
     }
 
@@ -185,71 +232,179 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadHomeCatalog(targetUrl: String = baseUrl.value) {
-        viewModelScope.launch {
-            _catalogState.value = CatalogState.Loading
-            val result = scraper.loadAndScrapeCatalog(targetUrl)
-            when {
-                result.rows.isNotEmpty() -> {
-                    val featured = result.rows.firstOrNull()?.movies?.firstOrNull()
-                    _catalogState.value = CatalogState.Success(
-                        featured = featured,
-                        rows = result.rows,
-                        genres = result.genres,
-                        sourceUrl = targetUrl
-                    )
-                }
-                else -> {
-                    _catalogState.value = CatalogState.ChannelHub(
-                        targetUrl = targetUrl,
-                        genres = buildGenresList()
-                    )
-                }
+    private fun originOf(url: String): String {
+        return runCatching {
+            val u = Uri.parse(url)
+            if (!u.scheme.isNullOrBlank() && !u.authority.isNullOrBlank()) {
+                "${u.scheme}://${u.authority}"
+            } else {
+                url.trimEnd('/')
             }
+        }.getOrElse { url.trimEnd('/') }
+    }
+
+    private fun activeBaseRoot(): String {
+        return (_resolvedBaseUrl.value ?: baseUrl.value).trimEnd('/')
+    }
+
+    private fun isKnownMirrorFamilyHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h.contains("lk21official") ||
+            h.contains("layarkaca") ||
+            h.contains("nontondrama") ||
+            h.contains("dunia21")
+    }
+
+    private fun remapUrlToActiveSource(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return trimmed
+        val targetOrigin = originOf(activeBaseRoot())
+        if (trimmed.startsWith("/")) return "$targetOrigin$trimmed"
+        if (trimmed.startsWith("//")) return "https:$trimmed"
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return trimmed
+        return runCatching {
+            val parsed = Uri.parse(trimmed)
+            val rawHost = parsed.host?.lowercase().orEmpty()
+            val targetParsed = Uri.parse(targetOrigin)
+            val targetHost = targetParsed.host?.lowercase().orEmpty()
+            if (rawHost.isNotBlank() &&
+                targetHost.isNotBlank() &&
+                rawHost != targetHost &&
+                isKnownMirrorFamilyHost(rawHost) &&
+                isKnownMirrorFamilyHost(targetHost)
+            ) {
+                parsed.buildUpon()
+                    .scheme(targetParsed.scheme ?: "https")
+                    .encodedAuthority(targetParsed.encodedAuthority)
+                    .build()
+                    .toString()
+            } else {
+                trimmed
+            }
+        }.getOrDefault(trimmed)
+    }
+
+    private fun remapMovieToActiveSource(movie: MovieItem): MovieItem {
+        val remappedDetail = remapUrlToActiveSource(movie.detailUrl)
+        return if (remappedDetail != movie.detailUrl) {
+            movie.copy(id = remappedDetail, detailUrl = remappedDetail)
+        } else {
+            movie
         }
     }
 
-    fun syncCatalogFromPortalJson(rawJson: String, sourceUrl: String) {
-        val parsed = scraper.parseCatalogJson(rawJson)
-        if (parsed.rows.isNotEmpty()) {
-            val featured = parsed.rows.firstOrNull()?.movies?.firstOrNull()
-            _catalogState.value = CatalogState.Success(
-                featured = featured,
-                rows = parsed.rows,
-                genres = parsed.genres,
-                sourceUrl = sourceUrl
-            )
+    fun loadHomeCatalog(targetUrl: String = baseUrl.value) {
+        viewModelScope.launch {
+            _catalogState.value = CatalogState.Loading
+
+            val normalizedTarget = targetUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+            var workingRoot = originOf(normalizedTarget)
+            var result = scraper.loadAndScrapeCatalog(normalizedTarget)
+
+            // Follow site-provided mirror redirect if homepage was a clean notice page
+            if (result.rows.isEmpty() && !result.isChallengePending && result.redirectCandidate.isNotBlank()) {
+                val redir = result.redirectCandidate
+                result = scraper.loadAndScrapeCatalog(redir)
+                if (result.rows.isNotEmpty()) {
+                    workingRoot = originOf(result.finalUrl.ifBlank { redir })
+                }
+            }
+
+            // If homepage loaded cleanly without Cloudflare/network failure but had no movie rows, check '/latest/' once
+            if (result.rows.isEmpty() && !result.isChallengePending && result.errorMessage == null) {
+                val effectiveOrigin = originOf(result.finalUrl.ifBlank { normalizedTarget })
+                val latestRes = scraper.loadAndScrapeCatalog("$effectiveOrigin/latest/")
+                if (latestRes.rows.isNotEmpty()) {
+                    workingRoot = originOf(latestRes.finalUrl.ifBlank { effectiveOrigin })
+                    result = latestRes
+                }
+            }
+
+            // Only if the primary domain itself failed to connect (not a stalled Cloudflare screen), probe mirrors quietly via OkHttp first
+            if (result.rows.isEmpty() && !result.isChallengePending && result.errorMessage != null &&
+                normalizedTarget.contains("lk21", ignoreCase = true)
+            ) {
+                val mirrorCandidates = listOf(
+                    "https://tv14.lk21official.cc/",
+                    "https://tv15.lk21official.cc/",
+                    "https://tv12.lk21official.cc/",
+                    "https://lk21official.cc/",
+                    "https://lk21official.cfd/"
+                ).filter { originOf(it) != originOf(normalizedTarget) }
+
+                for (mirror in mirrorCandidates) {
+                    val reachableUrl = scraper.probeMirrorReachable(mirror) ?: continue
+                    val mRes = scraper.loadAndScrapeCatalog(reachableUrl)
+                    if (mRes.rows.isNotEmpty()) {
+                        result = mRes
+                        workingRoot = originOf(mRes.finalUrl.ifBlank { reachableUrl })
+                        break
+                    }
+                }
+            }
+
+            if (result.rows.isNotEmpty()) {
+                if (result.finalUrl.isNotBlank()) {
+                    workingRoot = originOf(result.finalUrl)
+                }
+                _resolvedBaseUrl.value = "$workingRoot/"
+                val featured = result.rows.firstOrNull()?.movies?.firstOrNull()
+                _catalogState.value = CatalogState.Success(
+                    featured = featured,
+                    rows = result.rows,
+                    genres = result.genres,
+                    sourceUrl = "$workingRoot/"
+                )
+            } else {
+                _catalogState.value = CatalogState.Error(
+                    message = result.errorMessage
+                        ?: "Gagal memuat daftar film dari $targetUrl. Pastikan koneksi internet aktif lalu tekan Coba Lagi.",
+                    targetUrl = targetUrl
+                )
+            }
         }
     }
 
     fun loadMovieDetail(movie: MovieItem) {
         viewModelScope.launch {
-            _detailState.value = DetailState.Loading(movie)
-            val result = scraper.loadAndScrapeMovieDetail(movie)
+            val targetMovie = remapMovieToActiveSource(movie)
+            val sourceRoot = activeBaseRoot()
+            _detailState.value = DetailState.Loading(targetMovie)
+            var result = scraper.loadAndScrapeMovieDetail(targetMovie, sourceBaseUrl = "$sourceRoot/")
+            if (result.detail == null && targetMovie.detailUrl != movie.detailUrl) {
+                result = scraper.loadAndScrapeMovieDetail(movie, sourceBaseUrl = "$sourceRoot/")
+            }
+            val effectiveMovie = result.detail?.movie ?: targetMovie
             val resolved = if (result.detail != null) {
                 result.detail
             } else {
                 com.example.model.MovieDetail(
-                    movie = movie,
-                    synopsis = "Siap diputar langsung dari ${movie.detailUrl}",
+                    movie = effectiveMovie,
+                    synopsis = "Siap diputar langsung dari ${effectiveMovie.detailUrl}",
                     servers = listOf(
                         StreamServer(
                             name = "Server Utama",
-                            url = movie.detailUrl,
-                            quality = movie.quality.ifBlank { "HD" }
+                            url = effectiveMovie.detailUrl,
+                            quality = effectiveMovie.quality.ifBlank { "HD" }
                         )
                     )
                 )
             }
             _detailState.value = DetailState.Success(resolved)
 
-            // If user already tapped Play while details were still loading, upgrade Player with LK21's servers
+            // If user already tapped Play while details were still loading, upgrade Player with detected servers
             if (resolved.servers.isNotEmpty()) {
                 val updatedStack = _backStack.value.map { screen ->
-                    if (screen is AppScreen.Player && screen.detailPageUrl == movie.detailUrl) {
-                        val wasPlaceholder = screen.servers.size <= 1 && screen.streamUrl == movie.detailUrl
+                    if (screen is AppScreen.Player &&
+                        (screen.detailPageUrl == effectiveMovie.detailUrl || screen.detailPageUrl == movie.detailUrl)
+                    ) {
+                        val wasPlaceholder = screen.servers.size <= 1 &&
+                            (screen.streamUrl == effectiveMovie.detailUrl || screen.streamUrl == movie.detailUrl)
                         val merged = (resolved.servers + screen.servers)
-                            .filterNot { it.url == movie.detailUrl && resolved.servers.any { r -> r.url != movie.detailUrl } }
+                            .filterNot {
+                                (it.url == effectiveMovie.detailUrl || it.url == movie.detailUrl) &&
+                                    resolved.servers.any { r -> r.url != effectiveMovie.detailUrl && r.url != movie.detailUrl }
+                            }
                             .distinctBy { it.url }
                             .ifEmpty { resolved.servers }
                         if (wasPlaceholder) {
@@ -281,15 +436,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _searchLoading.value = true
             _searchStatusMessage.value = null
-            val root = baseUrl.value.trimEnd('/')
-            val searchUrl = "$root/?s=${Uri.encode(trimmed)}"
-            val result = scraper.loadAndScrapeCatalog(searchUrl)
+            val root = activeBaseRoot()
+            val siteOrigin = originOf(root)
+            val encoded = Uri.encode(trimmed)
+            val candidates = linkedSetOf<String>().apply {
+                add("$root/?s=$encoded")
+                if (siteOrigin != root) {
+                    add("$siteOrigin/?s=$encoded")
+                }
+                add("$siteOrigin/search/$encoded/")
+                add("$siteOrigin/search?q=$encoded")
+            }
+
+            var finalResult: com.example.data.ScrapedCatalogPayload? = null
+            for (searchUrl in candidates) {
+                val attempt = scraper.loadAndScrapeCatalog(searchUrl, refererUrl = "$root/")
+                finalResult = attempt
+                if (attempt.rows.isNotEmpty() || attempt.isChallengePending || attempt.errorMessage != null) {
+                    break
+                }
+            }
+
+            // If configured source is an unreachable LK21 domain and no resolved mirror exists yet, try reachable mirror
+            if ((finalResult == null || finalResult.rows.isEmpty()) &&
+                finalResult?.isChallengePending != true &&
+                finalResult?.errorMessage != null &&
+                _resolvedBaseUrl.value == null &&
+                siteOrigin.contains("lk21", ignoreCase = true)
+            ) {
+                val mirrors = listOf(
+                    "https://tv14.lk21official.cc",
+                    "https://tv15.lk21official.cc",
+                    "https://tv12.lk21official.cc",
+                    "https://lk21official.cc"
+                ).filter { it != siteOrigin }
+                for (mirror in mirrors) {
+                    val reachable = scraper.probeMirrorReachable("$mirror/") ?: continue
+                    val mOrigin = originOf(reachable)
+                    val mRes = scraper.loadAndScrapeCatalog("$mOrigin/?s=$encoded", refererUrl = "$mOrigin/")
+                    if (mRes.rows.isNotEmpty()) {
+                        _resolvedBaseUrl.value = "$mOrigin/"
+                        finalResult = mRes
+                        break
+                    }
+                }
+            }
+
             _searchLoading.value = false
-            if (result.rows.isNotEmpty()) {
-                _searchResults.value = result.rows.flatMap { it.movies }.distinctBy { it.detailUrl }
+            val foundMovies = finalResult?.rows?.flatMap { it.movies }?.distinctBy { it.detailUrl }.orEmpty()
+            if (foundMovies.isNotEmpty()) {
+                _searchResults.value = foundMovies
             } else {
                 _searchResults.value = emptyList()
-                _searchStatusMessage.value = "Menampilkan hasil langsung di Mode Web TV atau coba kata kunci lain."
+                _searchStatusMessage.value = finalResult?.errorMessage
+                    ?: "Tidak ditemukan hasil untuk \"$trimmed\" di $siteOrigin."
             }
         }
     }
@@ -297,7 +497,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun buildGenresList(): List<GenreLink> {
         val scraped = (catalogState.value as? CatalogState.Success)?.genres.orEmpty()
         if (scraped.isNotEmpty()) return scraped
-        val base = baseUrl.value.trimEnd('/')
+        val base = activeBaseRoot()
         return curatedGenres.map { g ->
             val path = g.url.removePrefix("https://tv13.lk21official.cc")
             g.copy(url = "$base$path")
@@ -309,13 +509,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _categoryLoading.value = true
             _categoryError.value = null
-            val result = scraper.loadAndScrapeCatalog(genre.url)
+            val root = activeBaseRoot()
+            val targetUrl = remapUrlToActiveSource(genre.url)
+            val result = scraper.loadAndScrapeCatalog(targetUrl, refererUrl = "$root/")
             _categoryLoading.value = false
             if (result.rows.isNotEmpty()) {
                 _categoryMovies.value = result.rows.flatMap { it.movies }.distinctBy { it.detailUrl }
             } else {
                 _categoryMovies.value = emptyList()
-                _categoryError.value = "Ketuk 'Tampilkan Halaman Kategori' di bawah untuk melihat daftar film ${genre.name}."
+                _categoryError.value = result.errorMessage
+                    ?: "Gagal memuat kategori ${genre.name}. Coba muat ulang."
             }
         }
     }
@@ -330,19 +533,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateBaseUrl(newUrl: String) {
         viewModelScope.launch {
+            _resolvedBaseUrl.value = null
+            _searchResults.value = emptyList()
+            _searchStatusMessage.value = null
+            _categoryMovies.value = emptyList()
+            _categoryError.value = null
+            _selectedGenre.value = null
+            _detailState.value = DetailState.Idle
             prefsRepo.setBaseUrl(newUrl)
             val updated = prefsRepo.baseUrlFlow.first()
-            _portalUrl.value = updated
             loadHomeCatalog(updated)
         }
     }
 
     fun setAdBlockEnabled(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setAdBlockEnabled(enabled) }
-    }
-
-    fun setCursorSpeed(speed: Float) {
-        viewModelScope.launch { prefsRepo.setCursorSpeed(speed) }
     }
 
     fun clearHistory() {

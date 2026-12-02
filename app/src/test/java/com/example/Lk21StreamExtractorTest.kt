@@ -140,4 +140,44 @@ class Lk21StreamExtractorTest {
         assertEquals("https://playeriframe.shop/iframe.php?url=xyz", parsed.iframes.first())
         assertEquals("TURBOVIP", parsed.servers.first().name)
     }
+
+    @Test
+    fun parsesAutoPlayStateFromWebViewJson() {
+        val escapedWebViewJson = "\"{\\\"playing\\\":true,\\\"hasVideo\\\":true,\\\"currentTime\\\":1.25}\""
+        assertEquals(true to true, Lk21StreamExtractor.parseAutoPlayState(escapedWebViewJson))
+
+        val unstartedJson = """{"playing":false,"hasVideo":true,"currentTime":0}"""
+        assertEquals(false to true, Lk21StreamExtractor.parseAutoPlayState(unstartedJson))
+
+        assertEquals(false to false, Lk21StreamExtractor.parseAutoPlayState("null"))
+    }
+
+    @Test
+    fun autoDetectsAllMirrorServersAndFiltersTrailers() {
+        val html = """
+            <html>
+              <body>
+                <iframe src="https://www.youtube.com/embed/trailer123"></iframe>
+                <iframe src="https://www.googletagmanager.com/ns.html?id=GTM-123"></iframe>
+                <div id="loadProviders">
+                  <a href="https://playeriframe.shop/iframe.php?url=abc&sv=turbovip" target="iframe">TURBOVIP</a>
+                  <a href="https://playeriframe.shop/iframe.php?url=abc&sv=p2p" target="iframe">P2P</a>
+                  <button onclick="loadPlayer('https://hydrax.net/watch/xyz99')">HYDRAX</button>
+                  <a data-link="https://filemoon.sx/e/demo456"></a>
+                </div>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val extracted = Lk21StreamExtractor.extractFromHtml(html, "https://tv13.lk21official.cc/sample-film/")
+        val names = extracted.servers.map { it.name }
+        val urls = extracted.servers.map { it.url }
+
+        assertTrue(names.contains("TURBOVIP"))
+        assertTrue(names.contains("P2P"))
+        assertTrue(names.contains("HYDRAX"))
+        assertTrue(names.contains("FILEMOON"))
+        assertFalse(urls.any { it.contains("youtube.com") || it.contains("googletagmanager") })
+        assertEquals("TURBOVIP", Lk21StreamExtractor.inferServerName("https://playeriframe.shop/iframe.php?url=abc&sv=turbovip", 1))
+    }
 }
